@@ -39,7 +39,9 @@ struct RoaringHasher {
     for (auto x : rr) {
       uint64_t t;
       MurmurHash3_x64_64(&x, sizeof(x), 0, &t);
-      t = (x>>i) | (x<<(64-i));
+      if (i != 0) {
+        t = (t >> i) | (t << (64 - i));
+      }
       r ^= t;
       i = (i+1)&63; // (i+1)%64
     }
@@ -87,7 +89,10 @@ struct KmerIndex {
   ~KmerIndex() {}
 
   std::pair<size_t,size_t> getECInfo() const; // Get max EC size encountered and second element is the number of nodes in which an EC is empty (b/c it was discarded)
-  double match_long(const char *s, int l, std::vector<std::pair<const_UnitigMap<Node>, int>>& v, bool partial = false, bool cfc = false) const;
+  double match_long(const char *s, int l, std::vector<std::pair<const_UnitigMap<Node>, int>>& v, bool cfc = false) const;
+  void buildLongReadSeedIndex(const ProgramOptions& opt);
+  Roaring matchLongReadSeeds(const char* sequence, int length, int min_range,
+                             ProgramOptions::StrandType strand) const;
   void match(const char *s, int l, std::vector<std::pair<const_UnitigMap<Node>, int>>& v, bool partial = false, bool cfc = false) const;
 
 //  bool matchEnd(const char *s, int l, std::vector<std::pair<int, int>>& v, int p) const;
@@ -138,11 +143,11 @@ struct KmerIndex {
   std::vector<uint32_t> target_lens_;
 
   std::vector<std::string> target_names_;
-  std::vector<std::string> target_seqs_; // populated on demand
+  mutable std::vector<std::string> target_seqs_; // populated on demand
   bool dfk_onlist; // If we want to not use D-list in intersecting ECs
   bool do_union; // If we want to do "pseudoalignment" via a "union" rather than an "intersection"
   bool no_jump; // If we want to skip the jumping logic during pseudoalignment
-  bool target_seqs_loaded;
+  mutable bool target_seqs_loaded;
   bool load_positional_info; // when should we load positional info in addition to strandedness
 
   // Sequences not in off-list: 1
@@ -159,6 +164,11 @@ struct KmerIndex {
   Roaring shade_sequences;
   bool use_shade;
   // End Shading
+
+ private:
+  // Each packed entry pairs a canonical seed with a graph color and its orientation.
+  std::vector<uint64_t> long_read_seeds_;
+  std::vector<const SparseVector<uint32_t>*> long_read_colors_;
 };
 
 #endif // KALLISTO_KMERINDEX_H

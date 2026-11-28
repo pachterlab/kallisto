@@ -4485,8 +4485,13 @@ const_UnitigMap<U, G> CompactedDBG<U, G>::findUnitig(const char* s, const size_t
         if (!isDNA(s[i])) return const_UnitigMap<U, G>();
     }
 
-    // need to check if we find it right away, need to treat this common case
-    const_UnitigMap<U, G> um = find(Kmer(s + pos));
+    return findUnitig(Kmer(s + pos), s, pos);
+}
+
+template<typename U, typename G>
+const_UnitigMap<U, G> CompactedDBG<U, G>::findUnitig(const Kmer& km, const char* s, const size_t pos) const {
+
+    const_UnitigMap<U, G> um = find(km);
 
     if (!um.isEmpty && !um.isShort && !um.isAbundant){
 

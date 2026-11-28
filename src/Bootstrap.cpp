@@ -3,7 +3,9 @@
 
 EMAlgorithm Bootstrap::run_em() {
     auto counts = mult_.sample();
-    EMAlgorithm em(counts, index_, tc_, mean_fls_, opt);
+    const std::vector<double> no_effective_lengths;
+    EMAlgorithm em(counts, index_, tc_, mean_fls_, opt,
+                   opt.long_read ? eff_lens_ : no_effective_lengths);
 
     //em.set_start(em_start);
     em.run(10000, 50, false, false);

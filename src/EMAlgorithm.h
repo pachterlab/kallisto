@@ -27,7 +27,9 @@ struct EMAlgorithm {
               const KmerIndex& index,
               const MinCollector& tc,
               const std::vector<double>& all_means,
-              const ProgramOptions& opt) :
+              const ProgramOptions& opt,
+              const std::vector<double>& effective_lengths = {},
+              bool build_weights = true) :
     index_(index),
     tc_(tc),
     num_trans_(index.target_names_.size()),
@@ -42,8 +44,9 @@ struct EMAlgorithm {
     opt(opt)
   {
     assert(all_fl_means.size() == index_.target_lens_.size());
-    eff_lens_ = calc_eff_lens(index_.target_lens_, all_fl_means);
-    weight_map_ = calc_weights(tc_.counts, ecmapinv_, eff_lens_);
+    eff_lens_ = effective_lengths.empty() ? calc_eff_lens(index_.target_lens_, all_fl_means)
+                                         : effective_lengths;
+    if (build_weights) weight_map_ = calc_weights(tc_.counts, ecmapinv_, eff_lens_);
     assert(target_names_.size() == eff_lens_.size());
   }
 
@@ -362,6 +365,24 @@ struct EMAlgorithm {
       for (int ec = 0; ec < num_trans_; ec++) {
         alpha_before_zeroes_[ec] = alpha_[ec];
       }
+    }
+
+    if (opt.long_read && opt.platform == "ONT" && !opt.long_em && opt.priors.empty() &&
+        !opt.pseudobam && !opt.genomebam) {
+      // Preserve compatibility evidence when abundance alone would collapse
+      // an ambiguous equivalence class onto a single isoform.
+      for (auto& abundance : alpha_) {
+        abundance *= 0.5;
+      }
+      for (const auto& ec : ecmapinv_) {
+        if (!ec.first.isEmpty() && counts_[ec.second] != 0) {
+          const double share = 0.5 * counts_[ec.second] / ec.first.cardinality();
+          for (const auto target : ec.first) {
+            alpha_[target] += share;
+          }
+        }
+      }
+      alpha_before_zeroes_ = alpha_;
     }
 
     if (verbose) {

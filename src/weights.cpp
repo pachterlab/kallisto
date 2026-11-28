@@ -27,6 +27,37 @@ std::vector<double> get_frag_len_means(const std::vector<uint32_t>& lengths,
   return frag_len_means;
 }
 
+std::vector<double> long_read_eff_lens(const KmerIndex& index,
+                                      const std::vector<uint64_t>& lengths,
+                                      const std::vector<uint32_t>& counts,
+                                      bool shrink) {
+  std::vector<double> result;
+  result.reserve(index.target_lens_.size());
+  double pooled = 1.0;
+  if (shrink) {
+    double total_length = 0.0;
+    double total_count = 0.0;
+    for (size_t i = 0; i < counts.size(); ++i) {
+      total_length += lengths[i];
+      total_count += counts[i];
+    }
+    if (total_count > 0.0) pooled = std::max(1.0, total_length / total_count - index.k);
+  }
+  for (size_t i = 0; i < index.target_lens_.size(); ++i) {
+    const double length = counts[i] == 0
+        ? static_cast<double>(index.target_lens_[i])
+        : static_cast<double>(lengths[i]) / counts[i];
+    double effective = std::max(1.0, length - index.k);
+    if (shrink) {
+      constexpr double prior_reads = 20.0;
+      const double support = counts[i] / (counts[i] + prior_reads);
+      effective = pooled * std::pow(effective / pooled, support);
+    }
+    result.push_back(effective);
+  }
+  return result;
+}
+
 // XXX: DEPRECATED
 std::vector<double> calc_eff_lens(const std::vector<uint32_t>& lengths, double mean)
 {

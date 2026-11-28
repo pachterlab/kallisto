@@ -120,11 +120,8 @@ int MinCollector::intersectKmersCFC(std::vector<std::pair<const_UnitigMap<Node>,
 
 int MinCollector::modeKmers(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v1,
                           std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v2, bool nonpaired, Roaring& r) const {
-  Roaring u1 = intersectECs(v1);
-  if (u1.isEmpty()) { u1 = modeECs(v1); }
-  
-  Roaring u2 = intersectECs(v2);
-  if (u2.isEmpty()) { u2 = modeECs(v2); }
+  Roaring u1 = collectLongRead(v1);
+  Roaring u2 = collectLongRead(v2);
 
   if (u1.isEmpty() && u2.isEmpty()) {
     return -1;
@@ -156,6 +153,65 @@ int MinCollector::modeKmers(std::vector<std::pair<const_UnitigMap<Node>, int32_t
   return 1;
 }
 
+
+bool MinCollector::selectLongReadTargets(
+    const char* read, int length, double unmapped_fraction, bool adaptive,
+    ProgramOptions::StrandType strand,
+    std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& hits,
+    std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& mate_hits,
+    Roaring& targets) const {
+  modeKmers(hits, mate_hits, mate_hits.empty(), targets);
+  if (!adaptive || (unmapped_fraction <= 0.8 && !targets.isEmpty()) || !mate_hits.empty()) {
+    return false;
+  }
+
+  const bool dlist_hit = !index.d_list.empty() &&
+      std::any_of(hits.begin(), hits.end(), [&](const auto& hit) {
+        return hit.first == index.um_dummy;
+      });
+  if (dlist_hit && !index.dfk_onlist) {
+    return false;
+  }
+
+  Roaring rescued = index.matchLongReadSeeds(read, length, min_range, strand);
+  if (!targets.isEmpty()) {
+    // Keep long-seed evidence when the shorter seeds disagree.
+    rescued &= targets;
+  }
+  if (!rescued.isEmpty()) {
+    if (dlist_hit) {
+      rescued.add(index.onlist_sequences.cardinality());
+    }
+    targets = std::move(rescued);
+    return true;
+  }
+
+  // Sparse 31-mers or longer already supply a specific exact anchor. For
+  // shorter indices require three disjoint supported windows on a weak read.
+  if (!targets.isEmpty() && index.k < 31 && unmapped_fraction > 0.8) {
+    int anchors = 0;
+    int next = 0;
+    for (const auto& hit : hits) {
+      if (dlist_hit && hit.first == index.um_dummy) {
+        continue;
+      }
+      if (!hit.first.getData()->ec[hit.first.dist].getIndices().intersect(targets)) {
+        continue;
+      }
+      const int start = std::max(next, hit.second);
+      const int end = hit.second + static_cast<int>(hit.first.len);
+      if (start < end) {
+        const int n = 1 + (end - start - 1) / index.k;
+        anchors += n;
+        next = start + n * index.k;
+      }
+    }
+    if (anchors < 3) {
+      targets = Roaring();
+    }
+  }
+  return false;
+}
 
 int MinCollector::intersectKmers(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v1,
                           std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v2, bool nonpaired, Roaring& r) const {
@@ -286,146 +342,78 @@ struct ComparePairsBySecond {
   }
 };
 
-Roaring MinCollector::modeECs(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const {
-  Roaring mode;
-  if (v.empty()) {
-    return mode;
+Roaring MinCollector::collectLongRead(
+    const std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& hits) const {
+  Roaring intersection;
+  if (hits.empty()) {
+    return intersection;
   }
-/***
-  sort(v.begin(), v.end(), [&](const std::pair<const_UnitigMap<Node>, int>& a, const std::pair<const_UnitigMap<Node>, int>& b)
-       {
-         if (a.first.isSameReferenceUnitig(b.first) &&
-             a.first.getData()->ec[a.first.dist] == b.first.getData()->ec[b.first.dist]) {
-           return a.second < b.second;
-         } else {
-           return a.first.getData()->id < b.first.getData()->id;
-         }
-       }); // sort by contig, and then first position
-***/
-  
-  mode = v[0].first.getData()->ec[v[0].first.dist].getIndices();
-  bool found_nonempty = !mode.isEmpty();
-  bool modeMultiMapping = false; 
-  Roaring lastEC = mode;
-  Roaring ec;
-  int modeCount = 0, curCount = 0; 
-  for (int i = 1; i < v.size(); i++) {
-    // Find a non-empty EC before we start taking the intersection
-    if (!found_nonempty) {
-      mode = v[i].first.getData()->ec[v[i].first.dist].getIndices();
-      found_nonempty = !mode.isEmpty();
-      if (found_nonempty && mode.cardinality() == 1 ) {
-        modeMultiMapping = true; 
+
+  bool dlist = false;
+  const Roaring* previous = nullptr;
+  int first = std::numeric_limits<int>::max();
+  int last = 0;
+  for (const auto& hit : hits) {
+    const auto& um = hit.first;
+    if (!index.d_list.empty() && um == index.um_dummy) {
+      if (!index.dfk_onlist) {
+        return {};
+      }
+      dlist = true;
+      continue;
+    }
+    const auto& targets = um.getData()->ec[um.dist].getIndices();
+    if (targets.isEmpty()) {
+      continue;
+    }
+    first = std::min(first, hit.second);
+    last = std::max(last, hit.second + static_cast<int>(um.len) - 1);
+    if (previous == nullptr || (previous != &targets && !intersection.isEmpty())) {
+      Roaring eligible = index.use_shade ? targets - index.shade_sequences : targets;
+      if (eligible.isEmpty()) {
+        continue;
+      }
+      if (previous == nullptr) {
+        intersection = std::move(eligible);
+      } else {
+        intersection &= eligible;
       }
     }
-    if (!v[i].first.isSameReferenceUnitig(v[i-1].first) ||
-        !(v[i].first.getData()->ec[v[i].first.dist] == v[i-1].first.getData()->ec[v[i-1].first.dist])) {
-      ec = v[i].first.getData()->ec[v[i].first.dist].getIndices();
-      if (ec == lastEC && !ec.isEmpty()) {
-        curCount += 1; 
-      } 
-      
-      // Don't intersect empty EC (because of thresholding)
-      if (!(ec == lastEC) && !ec.isEmpty()) {
-         if (index.dfk_onlist) { // In case we want to not intersect D-list targets
-           includeDList(mode, ec, index.onlist_sequences);
-         }
-         if (curCount > modeCount && (ec.cardinality() == 1 || modeMultiMapping)) {
-           if (ec.cardinality() == 1) {
-             modeMultiMapping = false; 
-           }
-           mode = std::move(lastEC); 
-           modeCount = curCount; 
-           //curCount = 0; //Technically, not correct mode, but for some reason was giving better results than mode...
-         }
-         curCount = 0; 
-         lastEC = std::move(ec);
-      }
-    }
+    previous = &targets;
   }
-  // find the range of support
-  int minpos = std::numeric_limits<int>::max();
-  int maxpos = 0;
-  for (auto& x : v) {
-    minpos = std::min(minpos, x.second);
-    maxpos = std::max(maxpos, x.second);
-  }
-  if ((maxpos-minpos + k) < min_range) {
-    return {};
-  }
-  if (modeCount > 0) {
-    return mode;
-  } else {
-    return {};
-  }
-}
-
-Roaring MinCollector::intersectECs_long(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const {
-  Roaring r;
-  if (v.empty()) {
-    return r;
-  }
-  sort(v.begin(), v.end(), [&](const std::pair<const_UnitigMap<Node>, int>& a, const std::pair<const_UnitigMap<Node>, int>& b)
-       {
-         if (a.first.isSameReferenceUnitig(b.first) &&
-             a.first.getData()->ec[a.first.dist] == b.first.getData()->ec[b.first.dist]) {
-           return a.second < b.second;
-         } else {
-           return a.first.getData()->id < b.first.getData()->id;
-         }
-       }); // sort by contig, and then first position
-
-  
-  r = v[0].first.getData()->ec[v[0].first.dist].getIndices();
-  bool found_nonempty = !r.isEmpty();
-  Roaring lastEC = r;
-  Roaring ec;
-  int curCount = 0; 
-
-  for (int i = 1; i < v.size(); i++) {
-
-    // Find a non-empty EC before we start taking the intersection
-    if (!found_nonempty) {
-      r = v[i].first.getData()->ec[v[i].first.dist].getIndices();
-      found_nonempty = !r.isEmpty();
-    }
-
-    if (!v[i].first.isSameReferenceUnitig(v[i-1].first) ||
-        !(v[i].first.getData()->ec[v[i].first.dist] == v[i-1].first.getData()->ec[v[i-1].first.dist])) {
-      curCount++; 
-      ec = v[i].first.getData()->ec[v[i].first.dist].getIndices();
-
-      // Don't intersect empty EC (because of thresholding)
-      if (!(ec == lastEC) && !ec.isEmpty()) {
-        if (index.dfk_onlist) { // In case we want to not intersect D-list targets
-          includeDList(r, ec, index.onlist_sequences);
-        }
-        if (curCount > 1) {
-          r &= ec;
-        }
-        if (r.isEmpty()) {
-          return r;
-        }
-        lastEC = std::move(ec);
-        curCount = 0; 
-      }
-    }
-  }
-
-  // find the range of support
-  int minpos = std::numeric_limits<int>::max();
-  int maxpos = 0;
-
-  for (auto& x : v) {
-    minpos = std::min(minpos, x.second);
-    maxpos = std::max(maxpos, x.second);
-  }
-
-  if ((maxpos-minpos + k) < min_range) {
+  if (previous == nullptr || last - first + index.k < min_range) {
     return {};
   }
 
-  return r;
+  if (intersection.isEmpty()) {
+    u_map_<Roaring, int, RoaringHasher> counts;
+    for (const auto& hit : hits) {
+      const auto& um = hit.first;
+      if (dlist && um == index.um_dummy) {
+        continue;
+      }
+      const auto& targets = um.getData()->ec[um.dist].getIndices();
+      Roaring eligible = index.use_shade ? targets - index.shade_sequences : targets;
+      if (!eligible.isEmpty()) {
+        counts[eligible] += um.len;
+      }
+    }
+
+    int best_count = 0;
+    for (const auto& entry : counts) {
+      if (entry.second > best_count) {
+        intersection = entry.first;
+        best_count = entry.second;
+      } else if (entry.second == best_count) {
+        // Keep all equally supported targets when the mode is tied.
+        intersection |= entry.first;
+      }
+    }
+  }
+  if (dlist && !intersection.isEmpty()) {
+    intersection.add(index.onlist_sequences.cardinality());
+  }
+  return intersection;
 }
 
 Roaring MinCollector::intersectECs(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const {
@@ -712,7 +700,7 @@ bool MinCollector::countBias(const char *s1, const char *s2, const std::vector<s
     contig_start += mc_bounds.first;
     contig_length = mc_bounds.second - contig_start;
 
-    size_t pos = um.dist - contig_start;
+    size_t pos = um.dist + (um.strand ? 0 : um.len - 1) - contig_start;
     if (( um.strand && ((int64_t)(pos - p) >= (int64_t)pre)) ||
         (!um.strand && ((int64_t)(contig_length - 1 - pos - p) >= (int64_t)pre))) {
 

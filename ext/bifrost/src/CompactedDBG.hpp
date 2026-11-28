@@ -493,6 +493,9 @@ class CompactedDBG {
         */
         const_UnitigMap<U, G> findUnitig(const char* s, const size_t pos, const size_t len) const;
 
+        // Extend a prevalidated k-mer at pos in a null-terminated query.
+        const_UnitigMap<U, G> findUnitig(const Kmer& km, const char* s, const size_t pos) const;
+
         /** Performs exact and/or inexact search of the k-mers of a sequence query in the Compacted de Bruijn graph.
         * @param s is a string representing the sequence to be searched (the query).
         * @param exact is a boolean indicating if the exact k-mers of string s must be searched.

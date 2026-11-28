@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include "Kmer.hpp"
 
 
@@ -16,13 +17,14 @@ class KmerIterator : public std::iterator<std::input_iterator_tag, std::pair<Kme
 
     public:
 
-        KmerIterator() : str(nullptr), invalid(true), pos_s(0), pos_e(0) {
+        KmerIterator() : str(nullptr), invalid(true), pos_s(0), pos_e(0), length(0) {
             
             p.first.set_empty();
             p.second = 0;
         }
 
-        KmerIterator(const char* s) : str(s), invalid(false), pos_s(0), pos_e(0) {
+        explicit KmerIterator(const char* s, int length = std::numeric_limits<int>::max())
+            : str(s), invalid(false), pos_s(0), pos_e(0), length(length) {
 
             p.first.set_empty();
             p.second = 0;
@@ -70,6 +72,7 @@ class KmerIterator : public std::iterator<std::input_iterator_tag, std::pair<Kme
         bool invalid;
         std::pair<Kmer, int> p;
         int pos_s, pos_e;
+        int length;
 };
 
 template<class HF>

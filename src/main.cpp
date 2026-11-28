@@ -4,9 +4,12 @@
 
 #include <CompactedDBG.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -19,6 +22,7 @@
 #include "H5Writer.h"
 #include "Inspect.h"
 #include "KmerIndex.h"
+#include "LongReadModel.h"
 #include "MinCollector.h"
 #include "PlaintextWriter.h"
 #include "ProcessReads.h"
@@ -41,6 +45,37 @@ bool checkFileExists(std::string fn) {
   struct stat stFileInfo;
   auto intStat = stat(fn.c_str(), &stFileInfo);
   return intStat == 0;
+}
+
+static void writeLongReadLengths(std::ostream& out, const std::vector<double>& lengths) {
+  out << std::setprecision(std::numeric_limits<double>::max_digits10);
+  for (size_t i = 0; i < lengths.size(); ++i) {
+    if (i != 0) {
+      out << ' ';
+    }
+    out << lengths[i];
+  }
+  out << '\n';
+}
+
+static void writeUnmappedRatios(std::ostream& out, const std::vector<double>& ratios) {
+  for (size_t i = 0; i < ratios.size(); ++i) {
+    if (i != 0) {
+      out << ',';
+    }
+    out << ratios[i];
+  }
+  out << '\n';
+}
+
+static double parseLongReadThreshold(const char* value) {
+  std::istringstream input(value);
+  double threshold;
+  if (input >> threshold && (input >> std::ws).eof() &&
+      threshold > 0.0 && threshold < 1.0) {
+    return threshold;
+  }
+  return 0.0;
 }
 
 void ParseOptionsIndex(int argc, char **argv, ProgramOptions &opt) {
@@ -218,6 +253,7 @@ void ParseOptionsEM(int argc, char **argv, ProgramOptions &opt) {
   int write_index_flag = 0;
   int single_flag = 0;
   int long_read_flag = 0;
+  int long_em_flag = 0;
   int single_overhang_flag = 0;
   int strand_FR_flag = 0;
   int strand_RF_flag = 0;
@@ -228,13 +264,20 @@ void ParseOptionsEM(int argc, char **argv, ProgramOptions &opt) {
   int do_union_flag = 0;
   int no_jump_flag = 0;
 
-  const char *opt_string = "t:i:l:P:s:o:n:m:d:b:g:c:p:";
+  const char *opt_string = "t:i:l:P:s:o:n:m:d:b:g:c:p:r:";
   static struct option long_options[] = {// long args
                                          {"verbose", no_argument, &verbose_flag, 1},
                                          {"plaintext", no_argument, &plaintext_flag, 1},
                                          {"write-index", no_argument, &write_index_flag, 1},
                                          {"single", no_argument, &single_flag, 1},
                                          {"long", no_argument, &long_read_flag, 1},
+                                         {"long-em", no_argument, &long_em_flag, 1},
+                                         {"long-reference", required_argument, 0, 1000},
+                                         {"long-model", required_argument, 0, 1001},
+                                         {"long-effective-length", required_argument, 0, 1002},
+                                         {"long-solver", required_argument, 0, 1003},
+                                         {"long-audit", no_argument, 0, 1004},
+                                         {"threshold", required_argument, 0, 'r'},
                                          {"single-overhang", no_argument, &single_overhang_flag, 1},
                                          {"fr-stranded", no_argument, &strand_FR_flag, 1},
                                          {"rf-stranded", no_argument, &strand_RF_flag, 1},
@@ -283,8 +326,28 @@ void ParseOptionsEM(int argc, char **argv, ProgramOptions &opt) {
         std::stringstream(optarg) >> opt.fld;
         break;
       }
+      case 1000:
+        opt.long_reference = optarg;
+        break;
+      case 1001:
+        opt.long_model = optarg;
+        break;
+      case 1002:
+        opt.long_effective_length = optarg;
+        break;
+      case 1003:
+        opt.long_solver = optarg;
+        break;
+      case 1004:
+        opt.long_audit = true;
+        break;
+      case 'r': {
+        opt.threshold = parseLongReadThreshold(optarg);
+        break;
+      }
       case 'P': {
         std::stringstream(optarg) >> opt.platform;
+        std::transform(opt.platform.begin(), opt.platform.end(), opt.platform.begin(), ::toupper);
         break;
       }
       case 's': {
@@ -349,6 +412,8 @@ void ParseOptionsEM(int argc, char **argv, ProgramOptions &opt) {
     opt.single_end = true;
   }
 
+  opt.long_em = long_em_flag != 0;
+
   if (long_read_flag) {
     opt.long_read = true;
     opt.single_end = true;
@@ -400,6 +465,7 @@ void ParseOptionsTCCQuant(int argc, char **argv, ProgramOptions &opt) {
   int matrix_to_directories = 0;
   int plaintext_flag = 0;
   int long_read_flag = 0;
+  int long_em_flag = 0;
   static struct option long_options[] = {
       {"plaintext", no_argument, &plaintext_flag, 1},
       {"matrix-to-files", no_argument, &matrix_to_files, 1},
@@ -409,6 +475,7 @@ void ParseOptionsTCCQuant(int argc, char **argv, ProgramOptions &opt) {
       {"threads", required_argument, 0, 't'},
       {"fragment-file", required_argument, 0, 'f'},
       {"long", no_argument, &long_read_flag, 1},
+      {"long-em", no_argument, &long_em_flag, 1},
       {"platform", required_argument, 0, 'P'},
       {"fragment-length", required_argument, 0, 'l'},
       {"sd", required_argument, 0, 's'},
@@ -493,6 +560,8 @@ void ParseOptionsTCCQuant(int argc, char **argv, ProgramOptions &opt) {
         break;
     }
   }
+  opt.long_em = long_em_flag != 0;
+
   if (long_read_flag) {
     opt.long_read = true;
   }
@@ -653,7 +722,7 @@ void ParseOptionsBus(int argc, char **argv, ProgramOptions &opt) {
         break;
       }
       case 'r': {
-        std::stringstream(optarg) >> opt.threshold;
+        opt.threshold = parseLongReadThreshold(optarg);
         break;
       }
       case 'N': {
@@ -976,10 +1045,9 @@ bool CheckOptionsBus(ProgramOptions &opt) {
     ret = false;
   }
 
-  if (opt.long_read && !(0 < opt.threshold && opt.threshold < 1)) {
-    std::cerr << "Threshold not in (0,1). Setting default threshold for unmapped kmers to 0.8"
-              << std::endl;
-    opt.threshold = 0.8;
+  if (opt.long_read && opt.threshold == 0.0) {
+    std::cerr << "Error: --threshold must be between 0 and 1" << std::endl;
+    ret = false;
   }
 
   if (opt.do_union && (opt.long_read || opt.aa)) {
@@ -1675,8 +1743,27 @@ bool CheckOptionsIndex(ProgramOptions &opt) {
   return ret;
 }
 
+static bool useDefaultLongReadModel(const ProgramOptions& opt) {
+  return opt.long_read && (opt.platform.empty() || opt.platform == "ONT" || opt.platform == "PACBIO") &&
+      !opt.long_em && !opt.aa && !opt.fusion && !opt.pseudobam && !opt.genomebam && !opt.bias &&
+      opt.bootstrap == 0 && opt.fld == 0.0 && opt.priors.empty() && opt.long_effective_length.empty();
+}
+
 bool CheckOptionsEM(ProgramOptions &opt, bool emonly = false) {
   bool ret = true;
+  if (!opt.long_effective_length.empty() &&
+      (emonly || !opt.long_read || opt.platform != "PACBIO" || opt.fld != 0.0 || opt.bias ||
+       (opt.long_effective_length != "estimated" && opt.long_effective_length != "unit" &&
+        opt.long_effective_length != "shrunk"))) {
+    std::cerr << "Error: --long-effective-length accepts estimated, unit, or shrunk "
+                 "for quant --long -P PacBio without bias or an explicit fragment length\n";
+    ret = false;
+  }
+  if (opt.long_read && opt.threshold == 0.0) {
+    std::cerr << "Error: --threshold must be between 0 and 1" << std::endl;
+    ret = false;
+  }
+
 
 #ifdef NO_HTSLIB
   if (opt.bam || opt.genomebam || opt.pseudobam) {
@@ -1686,6 +1773,41 @@ bool CheckOptionsEM(ProgramOptions &opt, bool emonly = false) {
 #endif
 
   std::cerr << std::endl;
+  if (!opt.long_reference.empty()) {
+    if (emonly || !opt.long_read || (opt.platform != "ONT" && opt.platform != "PACBIO") || opt.long_em ||
+        opt.pseudobam || opt.genomebam || opt.bias || opt.bootstrap > 0 ||
+        opt.fld != 0.0 || !opt.priors.empty()) {
+      std::cerr << "Error: --long-reference requires quant --long -P ONT or PacBio without"
+                   " --long-em, positional BAM, bias, bootstraps, fragment lengths or priors"
+                << std::endl;
+      ret = false;
+    }
+    if (opt.platform == "PACBIO" && !opt.long_effective_length.empty() &&
+        opt.long_effective_length != "unit") {
+      std::cerr << "Error: PacBio --long-reference uses unit effective lengths\n";
+      ret = false;
+    }
+    if (!checkFileExists(opt.long_reference)) {
+      std::cerr << "Error: --long-reference FASTA was not found" << std::endl;
+      ret = false;
+    }
+  }
+  if (!opt.long_model.empty() &&
+      (opt.long_reference.empty() ||
+       (opt.long_model != "sequence" && opt.long_model != "endpoints" &&
+        opt.long_model != "adaptive" && opt.long_model != "presence"))) {
+    std::cerr << "Error: --long-model requires --long-reference and accepts"
+                 " sequence, endpoints, adaptive, or presence" << std::endl;
+    ret = false;
+  }
+  if ((opt.long_audit || !opt.long_solver.empty()) &&
+      (emonly || (!useDefaultLongReadModel(opt) && opt.long_reference.empty()) ||
+       (!opt.long_solver.empty() && opt.long_solver != "em" && opt.long_solver != "squarem"))) {
+    std::cerr << "Error: --long-audit and --long-solver require read-specific long-read quantification."
+                 " Accepted solvers are em and squarem.\n";
+    ret = false;
+  }
+
   // check for index
   if (!emonly) {
     if (opt.index.empty()) {
@@ -1751,6 +1873,13 @@ bool CheckOptionsEM(ProgramOptions &opt, bool emonly = false) {
             "-s"
          << std::endl;
     ret = false;
+  } else if (opt.long_read && opt.fld == 0.0 && ret) {
+    std::cerr << (opt.platform == "ONT" || opt.long_effective_length == "unit" ||
+                  !opt.long_reference.empty() || (!emonly && useDefaultLongReadModel(opt))
+        ? "[quant] using unit effective lengths\n"
+        : opt.long_effective_length == "shrunk"
+            ? "[quant] shrinking effective lengths toward the library mean\n"
+            : "[quant] estimating effective lengths from uniquely mapped reads\n");
   } else if (opt.fld == 0.0 && ret) {
     // In the future, if we have single-end data we should require this
     // argument
@@ -2231,14 +2360,14 @@ void usageBus() {
        << std::endl
        << "    --unstranded              Treat all read as non-strand-specific" << std::endl
        << "    --paired                  Treat reads as paired" << std::endl
-       << "    --long                    Treat reads as long"
+       << "    --long                    Use adaptive long-read pseudoalignment"
        << std::endl
        //<< "    --error_rate              Estimated error rate of long reads (required for --long)"
        //<< std::endl
-       << "    --threshold               Threshold for rate of unmapped kmers per read"
+       << "    --threshold               Use an explicit unmatched k-mer fraction cutoff (exact matching only)"
        << std::endl
-       //<< "    --unmapped              Computed ratio of unmapped kmers for first 1M
-       //reads and output unmapped reads" << std::endl
+       << "    --unmapped                Write primary-index unmapped k-mer fractions and rejected reads"
+       << std::endl
        << "    --aa                      Align to index generated from a FASTA-file containing "
           "amino acid sequences"
        << std::endl
@@ -2323,6 +2452,18 @@ void usageEM(bool valid_input = true) {
        << "-o, --output-dir=STRING       Directory to write output to" << std::endl
        << std::endl
        << "Optional arguments:" << std::endl
+       << "    --long                    Quantify long reads with short-seed rescue and isoform rescoring" << std::endl
+       << "    --threshold               Use an explicit unmatched k-mer fraction cutoff (exact matching only)" << std::endl
+       << "    --long-em                 Use compatibility-class EM for long reads" << std::endl
+       << "    --long-reference=FASTA    Supply transcript sequences for rescoring (default: use the index)"
+       << std::endl
+       << "    --long-model              sequence, endpoints, adaptive, or experimental presence"
+       << "\n                              Requires --long-reference. Default policy uses adaptive for ONT"
+       << "\n                              and endpoints for PacBio"
+       << "\n    --long-effective-length   PacBio compatibility-class quant: estimated, unit, or shrunk"
+       << "\n    --long-solver=STRING      Choose squarem (default) or plain em for long-read inference"
+       << "\n    --long-audit              Write read candidates and assignments to long_audit.tsv"
+       << std::endl
        << "-b, --bootstrap-samples=INT   Number of bootstrap samples (default: 0)" << std::endl
        << "    --seed=INT                Seed for the bootstrap sampling (default: 42)" << std::endl
        << "    --plaintext               Output plaintext instead of HDF5" << std::endl
@@ -2395,10 +2536,12 @@ void usageTCCQuant(bool valid_input = true) {
        << "-e, --ec-file=FILE            File containing equivalence classes" << std::endl
        << "                              (default: equivalence classes are taken from the index)"
        << std::endl
-       << "-f, --fragment-file=FILE      File containing fragment length distribution" << std::endl
+       << "-f, --fragment-file=FILE      Fragment histogram or, with --long, per-target effective lengths"
+       << std::endl
        << "                              (default: effective length normalization is not performed)"
        << std::endl
-       << "--long                        Use version of EM for long reads " << std::endl
+       << "--long                        Use long-read allocation" << std::endl
+       << "--long-em                     Use unregularized long-read allocation" << std::endl
        << "-P, --platform.               [PacBio or ONT] used for sequencing " << std::endl
        << "-l, --fragment-length=DOUBLE  Estimated average fragment length" << std::endl
        << "-s, --sd=DOUBLE               Estimated standard deviation of fragment length" << std::endl
@@ -2540,30 +2683,7 @@ int main(int argc, char *argv[]) {
 
       KmerIndex index(opt);
       index.load(opt);
-
-      if (opt.long_read) {
-        double error_rate_threshold_tmp = ((1.0 / opt.error_rate - 2 * index.k) * opt.error_rate);
-        // std::cerr << "Suggested threshold for novel reads to " << error_rate_threshold_tmp <<
-        // std::endl;
-        if (1 > opt.threshold && opt.threshold > 0) {
-          // std::cerr << "Using supplied threshold " << opt.threshold << std::endl;
-        } else if (0 < error_rate_threshold_tmp && error_rate_threshold_tmp < 1) {
-          opt.threshold = error_rate_threshold_tmp;
-          std::cerr << "Using computed threshold " << opt.threshold << std::endl;
-        } else {
-          opt.threshold = .8;
-          std::cerr << "Supplied and computed threshold are invalid, using default value of "
-                    << opt.threshold << std::endl;
-        }
-        /***
-        int suggested_k = int((1.0/opt.error_rate)/2.0) - 1;
-        if (suggested_k % 2 == 0) {
-           std::cerr << "Suggested kmer length for error rate is: " << suggested_k-1 << std::endl;
-        } else {
-           std::cerr << "Suggested kmer length for error rate is: " << suggested_k << std::endl;
-        }
-        ***/
-      }
+      index.buildLongReadSeedIndex(opt);
 
       bool guessChromosomes = true;
       Transcriptome model;  // empty
@@ -2603,25 +2723,8 @@ int main(int argc, char *argv[]) {
           std::ofstream flensout_f((opt.output + "/flens.txt"));
           for (size_t id = 0; id < opt.batch_ids.size(); id++) {
             if (opt.long_read) {
-              // Should I be using batchFlens?
-              std::vector<uint32_t> fld_lr = MP.batchFlens_lr[id];
-              std::vector<uint32_t> fld_lr_c = MP.batchFlens_lr_c[id];
-              for (size_t i = 0; i < fld_lr.size(); ++i) {
-                if (i != 0) {
-                  flensout_f << " ";
-                }
-                if (fld_lr_c[i] > 0.5) {
-                  // Good results with comment below.
-                  // flensout_f << std::fabs((double)fld_lr[i] / (double)fld_lr_c[i] -
-                  // index.k);//index.target_lens_[i] - (double)fld_lr[i] / (double)fld_lr_c[i] -
-                  // k); // take mean of recorded uniquely aligning read lengths
-                  flensout_f << std::fabs(((double)fld_lr[i] / (double)fld_lr_c[i]) - index.k);
-                } else {
-                  flensout_f << std::fabs(index.target_lens_[i] -
-                                          index.k);  // index.target_lens_[i]);
-                }
-              }
-              flensout_f << "\n";
+              writeLongReadLengths(flensout_f, long_read_eff_lens(
+                  index, MP.batchFlens_lr[id], MP.batchFlens_lr_c[id]));
             } else {
               std::vector<uint32_t> fld = MP.batchFlens[id];
               for (size_t i = 0; i < fld.size(); ++i) {
@@ -2635,19 +2738,11 @@ int main(int argc, char *argv[]) {
           }
           flensout_f.close();
 
-          if (opt.unmapped) {
-            std::ofstream um_f((opt.output + "/unmapped_ratio.txt"));
-            for (size_t id = 0; id < opt.batch_ids.size(); id++) {
-              std::vector<double> unmapped_l = MP.tc.unmapped_list;
-              for (size_t i = 0; i < unmapped_l.size(); ++i) {
-                if (i != 0) {
-                  um_f << ",";
-                }
-                um_f << unmapped_l[i];
-              }
-              um_f << ",";
+          if (opt.long_read && opt.unmapped) {
+            std::ofstream um_f(opt.output + "/unmapped_ratio.txt");
+            for (const auto& ratios : MP.batchUnmapped_list) {
+              writeUnmappedRatios(um_f, ratios);
             }
-            um_f.close();
           }
         }
       } else {
@@ -2690,7 +2785,6 @@ int main(int argc, char *argv[]) {
           }
         }
         std::vector<uint32_t> fld;
-        std::vector<uint32_t> fld_c;
         if (opt.busOptions.paired && !opt.long_read) {
           fld = collection.flens;  // copy
           collection.compute_mean_frag_lens_trunc();
@@ -2708,41 +2802,14 @@ int main(int argc, char *argv[]) {
           flensout_f << "\n";
           flensout_f.close();
         } else if (opt.long_read) {
-          opt.busOptions.threshold = opt.threshold;
-          fld = collection.flens_lr;      // copy
-          fld_c = collection.flens_lr_c;  // copy
-          // Write out index:
-          index.write((opt.output + "/index.saved"), false, opt.threads);
-          // Write out fragment length distribution:
-          std::remove((opt.output + "/flens.txt").c_str());
-          std::ofstream flensout_f((opt.output + "/flens.txt"));
-          for (size_t i = 0; i < fld.size(); ++i) {
-            if (i > 0.0001) {
-              flensout_f << " ";
-            }
-            if (fld_c[i] > 0.5) {
-              flensout_f << std::fabs(
-                  (double)fld[i] / (double)fld_c[i] -
-                  index.k);  // index.target_lens_[i] - (double)fld[i] / (double)fld_c[i] - k); //
-                             // take mean of recorded uniquely aligning read lengths
-            } else {
-              flensout_f << std::fabs(index.target_lens_[i] -
-                                      index.k);  // index.target_lens_[i] - 31);
-            }
-          }
-          flensout_f << "\n";
-          flensout_f.close();
+          index.write(opt.output + "/index.saved", false, opt.threads);
+          std::ofstream flensout_f(opt.output + "/flens.txt");
+          writeLongReadLengths(flensout_f,
+              long_read_eff_lens(index, collection.flens_lr, collection.flens_lr_c));
 
           if (opt.unmapped) {
-            std::ofstream um_f((opt.output + "/unmapped_ratio.txt"));
-            std::vector<double> unmapped_l = collection.unmapped_list;
-            for (size_t i = 0; i < unmapped_l.size(); ++i) {
-              if (i != 0) {
-                um_f << ",";
-              }
-              um_f << unmapped_l[i];
-            }
-            um_f.close();
+            std::ofstream um_f(opt.output + "/unmapped_ratio.txt");
+            writeUnmappedRatios(um_f, collection.unmapped_list);
           }
         } else if (opt.busOptions.umi[0].fileno == -1) {
           // Write out index:
@@ -2812,8 +2879,11 @@ int main(int argc, char *argv[]) {
       } else {
         // run the em algorithm
         KmerIndex index(opt);
+        const bool use_index_reference = opt.long_reference.empty() && useDefaultLongReadModel(opt);
+        if (use_index_reference) index.load_positional_info = true;
         index.load(opt);
-        if (opt.fusion) {
+        index.buildLongReadSeedIndex(opt);
+        if (opt.fusion || use_index_reference) {
           // need full transcript sequences
           index.loadTranscriptSequences();
         }
@@ -2835,7 +2905,23 @@ int main(int argc, char *argv[]) {
 
         MinCollector collection(index, opt);
         MasterProcessor MP(index, opt, collection, model);
+        std::unique_ptr<LongReadModel> long_read_model;
+        if (use_index_reference || !opt.long_reference.empty()) {
+          try {
+            long_read_model.reset(new LongReadModel(index, opt));
+          } catch (const std::runtime_error& error) {
+            std::cerr << "Error: " << error.what() << std::endl;
+            return 1;
+          }
+          MP.long_read_model = long_read_model.get();
+        }
+        const auto mapping_start = std::chrono::steady_clock::now();
         num_processed = ProcessReads(MP, opt);
+        if (long_read_model) {
+          const auto elapsed = std::chrono::steady_clock::now() - mapping_start;
+          std::cerr << "[long] mapping and scoring took "
+                    << std::chrono::duration<double>(elapsed).count() << " s\n";
+        }
 
         // save modified index for future use
         if (opt.write_index) {
@@ -2844,7 +2930,15 @@ int main(int argc, char *argv[]) {
 
         // if mean FL not provided, estimate
         std::vector<uint32_t> fld;
-        if (opt.fld == 0.0) {
+        std::vector<double> effective_lengths;
+        if (opt.long_read && opt.fld == 0.0) {
+          effective_lengths = opt.platform == "ONT" || opt.long_effective_length == "unit" ||
+                              long_read_model
+              ? std::vector<double>(index.target_lens_.size(), 1.0)
+              : long_read_eff_lens(index, collection.flens_lr, collection.flens_lr_c,
+                                   opt.long_effective_length == "shrunk");
+          fld = collection.flens;
+        } else if (opt.fld == 0.0) {
           fld = collection.flens;  // copy
           collection.compute_mean_frag_lens_trunc();
         } else {
@@ -2862,13 +2956,24 @@ int main(int argc, char *argv[]) {
 
         auto fl_means = get_frag_len_means(index.target_lens_, collection.mean_fl_trunc);
 
-        EMAlgorithm em(collection.counts, index, collection, fl_means, opt);
+        EMAlgorithm em(collection.counts, index, collection, fl_means, opt, effective_lengths,
+                       !long_read_model);
         if (opt.priors != "") {
           std::vector<double> priors = EMAlgorithm::read_priors(opt.priors);
           em.set_priors(priors);
           priors.clear();
         }
-        em.run(10000, 50, true, opt.bias);
+        if (long_read_model) {
+          try {
+            em.alpha_ = long_read_model->quantify(collection.counts, true);
+            em.alpha_before_zeroes_ = em.alpha_;
+          } catch (const std::runtime_error& error) {
+            std::cerr << "Error: " << error.what() << std::endl;
+            return 1;
+          }
+        } else {
+          em.run(10000, 50, true, opt.bias);
+        }
 
         std::string call = argv_to_string(argc, argv);
 
@@ -3099,6 +3204,7 @@ int main(int argc, char *argv[]) {
         FLD_mat.resize(nrow, {});
         EffLen_mat.resize(nrow, {});
         std::vector<std::vector<uint32_t>> FLDs;
+        std::vector<std::vector<double>> long_eff_lens;
         Transcriptome model;  // empty model
 
         if (index.onlist_sequences.cardinality() > 0) {
@@ -3125,44 +3231,58 @@ int main(int argc, char *argv[]) {
         size_t num_trans = index.target_names_.size();
 
         const bool calcEffLen = !opt.fldFile.empty() || opt.fld != 0.0;
-        if (calcEffLen && !opt.fldFile.empty() &&
-            (!opt.long_read ||
-             opt.platform == "PACBIO")) {  // Parse supplied fragment length distribution file
-          std::ifstream infld((opt.fldFile));
-          if (infld.is_open()) {
-            std::string line;
-            while (getline(infld, line)) {
-              if (line.empty() || line.rfind("#", 0) == 0) {
-                continue;  // Ignore empty lines or lines that begin with a #
-              }
-              std::vector<uint32_t> tmp_vec;
-              std::stringstream ss(line);
-              while (ss.good()) {
-                std::string tmp_val;
-                getline(ss, tmp_val, ' ');
-                int tmp_val_num = std::atoi(tmp_val.c_str());
-                if (tmp_val_num < 0) {
-                  std::cerr << "Error: Fragment length distribution file contains invalid value: "
-                            << tmp_val_num << std::endl;
-                  exit(1);
-                }
-                tmp_vec.push_back(tmp_val_num);
-              }
-              if (tmp_vec.size() != MAX_FRAG_LEN && tmp_vec.size() != index.target_lens_.size()) {
-                std::cerr << "Error: Fragment length distribution file contains a line with "
-                          << tmp_vec.size() << " values; expected: " << MAX_FRAG_LEN << std::endl;
+        const bool use_length_model = !opt.long_read || opt.platform != "ONT";
+        const bool use_histogram = use_length_model &&
+            (opt.fld != 0.0 || (!opt.long_read && !opt.fldFile.empty()));
+        if (use_length_model && !opt.fldFile.empty()) {
+          std::ifstream infld(opt.fldFile);
+          if (!infld) {
+            std::cerr << "Error: could not open file " << opt.fldFile << std::endl;
+            exit(1);
+          }
+
+          const size_t columns = opt.long_read ? num_trans : MAX_FRAG_LEN;
+          std::string line;
+          while (std::getline(infld, line)) {
+            std::istringstream fields(line);
+            if ((fields >> std::ws).eof() || fields.peek() == '#') {
+              continue;
+            }
+            std::vector<uint32_t> histogram;
+            std::vector<double> effective_lengths;
+            std::string token;
+            while (fields >> token) {
+              std::istringstream number(token);
+              double value;
+              if (!(number >> value) || number.peek() != std::char_traits<char>::eof() ||
+                  !std::isfinite(value) || value < 0 ||
+                  (!opt.long_read && (value > std::numeric_limits<uint32_t>::max() ||
+                                      std::trunc(value) != value))) {
+                std::cerr << "Error: Invalid fragment file value " << token << std::endl;
                 exit(1);
               }
-              FLDs.push_back(tmp_vec);
+              if (opt.long_read) {
+                effective_lengths.push_back(std::max(1.0, value));
+              } else {
+                histogram.push_back(static_cast<uint32_t>(value));
+              }
             }
-            if (FLDs.size() != 1 &&
-                (FLDs.size() != nrow && FLDs.size() != index.target_lens_.size())) {
-              std::cerr << "Error: Fragment length distribution file contains " << FLDs.size()
-                        << " valid lines; expected: " << nrow << std::endl;
+            const size_t values = opt.long_read ? effective_lengths.size() : histogram.size();
+            if (values != columns) {
+              std::cerr << "Error: Fragment file row has " << values
+                        << " values; expected " << columns << std::endl;
               exit(1);
             }
-          } else {
-            std::cerr << "Error: could not open file " << opt.fldFile << std::endl;
+            if (opt.long_read) {
+              long_eff_lens.push_back(std::move(effective_lengths));
+            } else {
+              FLDs.push_back(std::move(histogram));
+            }
+          }
+          const size_t rows = opt.long_read ? long_eff_lens.size() : FLDs.size();
+          if (rows != 1 && (rows == 0 || rows != static_cast<size_t>(nrow))) {
+            std::cerr << "Error: Fragment file has " << rows << " data rows; expected one or "
+                      << nrow << std::endl;
             exit(1);
           }
         }
@@ -3189,30 +3309,24 @@ int main(int argc, char *argv[]) {
           }
 
           std::vector<double> fl_means;
-          if (calcEffLen && (!opt.long_read || !(opt.platform == "ONT"))) {
+          const std::vector<double> no_effective_lengths;
+          const auto& effective_lengths = long_eff_lens.empty()
+              ? no_effective_lengths
+              : long_eff_lens[long_eff_lens.size() == 1 ? 0 : id];
+          if (use_histogram) {
             if (opt.fld != 0.0) {
               collection.init_mean_fl_trunc(opt.fld, opt.sd);
             } else {
-              std::vector<uint32_t> fld;
-              if (FLDs.size() ==
-                  1) {  // Only one distribution supplied; will use this for everything
-                fld = FLDs[0];
-              } else {
-                fld = FLDs[id];
-              }
-              collection.flens = fld;
+              collection.flens = FLDs[FLDs.size() == 1 ? 0 : id];
               collection.compute_mean_frag_lens_trunc(false);
             }
             fl_means = get_frag_len_means(index.target_lens_, collection.mean_fl_trunc);
-            double mean_fl = collection.get_mean_frag_len(true);
-            double sd_fl = collection.get_sd_frag_len();
-            FLD_mat[id] = {mean_fl, sd_fl};
-          } else {  // Set mean fragment lengths to be target lengths so that effective lengths are
-                    // all one
-            fl_means = std::vector<double>(index.target_lens_.begin(), index.target_lens_.end());
+            FLD_mat[id] = {collection.get_mean_frag_len(true), collection.get_sd_frag_len()};
+          } else {
+            fl_means.assign(index.target_lens_.begin(), index.target_lens_.end());
           }
 
-          EMAlgorithm em(collection.counts, index, collection, fl_means, opt);
+          EMAlgorithm em(collection.counts, index, collection, fl_means, opt, effective_lengths);
           if (opt.priors != "") {
             em.set_priors(priors);
           }

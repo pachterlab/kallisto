@@ -28,11 +28,14 @@
 #endif // NO_HTSLIB
 
 class MasterProcessor;
+class LongReadModel;
 
 int64_t ProcessReads(MasterProcessor& MP, const  ProgramOptions& opt);
 int64_t ProcessBatchReads(MasterProcessor& MP, const ProgramOptions& opt);
 int64_t ProcessBUSReads(MasterProcessor& MP, const ProgramOptions& opt);
-std::pair<const_UnitigMap<Node>, int> findFirstMappingKmer(const std::vector<std::pair<const_UnitigMap<Node>, int>> &v);
+std::pair<const_UnitigMap<Node>, int> findFirstMappingKmer(
+    const std::vector<std::pair<const_UnitigMap<Node>, int>> &v,
+    const Roaring* targets = nullptr);
 
 class SequenceReader {
 public:
@@ -175,7 +178,10 @@ class MasterProcessor {
 public:
   MasterProcessor (KmerIndex &index, const ProgramOptions& opt, MinCollector &tc, const Transcriptome& model)
     : tc(tc), index(index), model(model), opt(opt), numreads(0), transfer_threshold(1), counter(0)
-    ,nummapped(0), num_umi(0), bufsize(1ULL<<23), tlencount(0), biasCount(0), maxBiasCount((opt.bias) ? 1000000 : 0), last_pseudobatch_id (-1) {
+    ,nummapped(0), num_umi(0),
+    // Long-read diagnostics retain qualities as well as sequences.
+    bufsize(1ULL << (opt.long_read ? 24 : 23)),
+    tlencount(0), biasCount(0), maxBiasCount((opt.bias) ? 1000000 : 0), last_pseudobatch_id (-1) {
 
       #ifndef NO_HTSLIB
       bamfp = nullptr;
@@ -195,19 +201,22 @@ public:
       std::vector<std::mutex> mutexes(opt.threads);
       transfer_locks.swap(mutexes);
 
-      if (opt.batch_mode) { // Set up recording of lengths individually for each batch
-        if (opt.long_read) {
-          tlencounts.assign(opt.batch_ids.size(), 0);
-          //std::cerr << "Is this assignment of batchFlens space causing abort?" << std::endl; std::cerr.flush();
-          batchFlens_lr.assign(opt.batch_ids.size(), std::vector<uint32_t>(index.target_lens_.size(),0));
-          batchFlens_lr_c.assign(opt.batch_ids.size(), std::vector<uint32_t>(index.target_lens_.size(),0));
-          //std::cerr << "Passed assignment of batchFlens" << std::endl; std::cerr.flush();
-          batchUnmapped_list.assign(opt.batch_ids.size(), std::vector<double>(3000000/opt.batch_ids.size(),0));
-        } else {
-          tlencounts.assign(opt.batch_ids.size(), 0);
-          batchFlens.assign(opt.batch_ids.size(), std::vector<uint32_t>(1000,0));
+      if (opt.batch_mode) {
+        const auto batches = opt.batch_ids.size();
+        tlencounts = std::vector<std::atomic<int>>(batches);
+        for (auto& count : tlencounts) {
+          count.store(0, std::memory_order_relaxed);
         }
-      } 
+        if (opt.long_read) {
+          batchFlens_lr.assign(batches, std::vector<uint64_t>(index.target_lens_.size(), 0));
+          batchFlens_lr_c.assign(batches, std::vector<uint32_t>(index.target_lens_.size(), 0));
+          if (opt.unmapped) {
+            batchUnmapped_list.resize(batches);
+          }
+        } else {
+          batchFlens.assign(batches, std::vector<uint32_t>(1000, 0));
+        }
+      }
       if (opt.batch_ids.size() > 0) {
         std::unordered_map<std::string,int> batch_map;
         batch_id_mapping.resize(opt.batch_ids.size());
@@ -227,7 +236,7 @@ public:
         ofusion << "TYPE\tNAME1\tSEQ1\tKPOS1\tNAME2\tSEQ2\tKPOS2\tINFO\tPOS1\tPOS2\n";
       }
       if (opt.long_read) {
-        ofusion.open(opt.output + "/novel.fastq");
+        onovel.open(opt.output + "/novel.fastq");
       }
       if (opt.pseudobam) {
         pseudobatchf_out.open(opt.output + "/pseudoaln.bin", std::ios::out | std::ios::binary);
@@ -290,6 +299,7 @@ public:
   MinCollector& tc;
   KmerIndex& index;
   const Transcriptome& model;
+  LongReadModel* long_read_model = nullptr;
   const int numSortFiles = 32;
 
   const ProgramOptions& opt;
@@ -303,11 +313,11 @@ public:
   int bus_umi_len[33];
 
   std::atomic<int> tlencount;
-  std::vector<int> tlencounts;
+  std::vector<std::atomic<int>> tlencounts;
   std::atomic<int> biasCount;
   std::vector<std::vector<double>> batchUnmapped_list; 
   std::vector<std::vector<uint32_t>> batchFlens;
-  std::vector<std::vector<uint32_t>> batchFlens_lr;
+  std::vector<std::vector<uint64_t>> batchFlens_lr;
   std::vector<std::vector<uint32_t>> batchFlens_lr_c;
   std::vector<std::vector<int32_t>> tmp_bc;
   const int maxBiasCount;
@@ -324,7 +334,9 @@ public:
   std::vector<PseudoAlignmentBatch> pseudobatch_stragglers;
   int last_pseudobatch_id;
   void outputFusion(const std::stringstream &o);
-  void outputNovel(const std::stringstream &o);
+  void outputNovel(const char* reason, const std::pair<const char*, int>& name,
+                   const std::pair<const char*, int>& sequence,
+                   const std::pair<const char*, int>& quality);
   void processReads();
   #ifndef NO_HTSLIB
   htsFile *bamfp;
@@ -335,7 +347,7 @@ public:
   void writeSortedPseudobam(const std::vector<std::vector<bam1_t>> &bvv);
   #endif
   std::vector<uint64_t> breakpoints;
-  void update(const std::vector<uint32_t>& c, const std::vector<Roaring>& newEcs, std::vector<std::pair<Roaring, std::string>>& ec_umi, std::vector<std::pair<Roaring, std::string>> &new_ec_umi, int n, std::vector<int>& flens, std::vector<double>& unmapped_list, std::vector<int>& flens_lr, std::vector<int>& flens_lr_c, std::vector<int> &bias, const PseudoAlignmentBatch& pseudobatch, std::vector<BUSData> &bv, std::vector<std::pair<BUSData, Roaring>> newB, int *bc_len, int *umi_len,   int id = -1, int local_id = -1);
+  void update(const std::vector<uint32_t>& c, const std::vector<Roaring>& newEcs, std::vector<std::pair<Roaring, std::string>>& ec_umi, std::vector<std::pair<Roaring, std::string>> &new_ec_umi, int n, std::vector<int>& flens, std::vector<double>& unmapped_list, std::vector<uint64_t>& flens_lr, std::vector<int>& flens_lr_c, std::vector<int> &bias, const PseudoAlignmentBatch& pseudobatch, std::vector<BUSData> &bv, std::vector<std::pair<BUSData, Roaring>> newB, int *bc_len, int *umi_len,   int id = -1, int local_id = -1);
 };
 
 class ReadProcessor {
@@ -366,7 +378,7 @@ public:
   std::vector<Roaring> newEcs;
   std::vector<double> unmapped_list; 
   std::vector<int> flens;
-  std::vector<int> flens_lr;
+  std::vector<uint64_t> flens_lr;
   std::vector<int> flens_lr_c;
   std::vector<int> bias5;
 
@@ -409,7 +421,7 @@ public:
   std::vector<Roaring> newEcs;
   std::vector<double> unmapped_list; 
   std::vector<int> flens;
-  std::vector<int> flens_lr;
+  std::vector<uint64_t> flens_lr;
   std::vector<int> flens_lr_c;
   std::vector<int> bias5;
   std::vector<uint32_t> counts;

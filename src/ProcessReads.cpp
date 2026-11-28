@@ -9,6 +9,7 @@
 #include "BUSData.h"
 #include "BUSTools.h"
 #include "Fusion.h"
+#include "LongReadModel.h"
 #include "Node.hpp"
 #include "PseudoBam.h"
 
@@ -42,28 +43,27 @@ bool isSubset(const std::vector<int> &x, const std::vector<int> &y) {
 }
 
 std::pair<const_UnitigMap<Node>, int> findFirstMappingKmer(
-    const std::vector<std::pair<const_UnitigMap<Node>, int>> &v) {
-  const_UnitigMap<Node> um;
-  int p = -1;
-  if (!v.empty()) {
-    um = v[0].first;
-    p = v[0].second;
-    for (auto &x : v) {
-      if (x.second < p) {
-        um = x.first;
-        p = x.second;
-      }
+    const std::vector<std::pair<const_UnitigMap<Node>, int>> &hits,
+    const Roaring* targets) {
+  const_UnitigMap<Node> first;
+  int pos = -1;
+  for (const auto& hit : hits) {
+    const auto& um = hit.first;
+    if ((pos == -1 || hit.second < pos) &&
+        (targets == nullptr || um.getData()->ec[um.dist].getIndices().intersect(*targets))) {
+      first = um;
+      pos = hit.second;
     }
   }
-  return std::make_pair(um, p);
+  return {first, pos};
 }
 
 void doStrandSpecificity(Roaring &u, const ProgramOptions::StrandType strand,
                          const std::vector<std::pair<const_UnitigMap<Node>, int32_t>> &v,
                          const std::vector<std::pair<const_UnitigMap<Node>, int32_t>> &v2,
-                         bool comprehensive = false) {
-  if (comprehensive) {  // Comprehensive means we check every position's strand specificity (not
-                        // used in standard usage)
+                         bool comprehensive = false, bool long_read = false) {
+  // The short-read comprehensive mode checks the strand of every hit.
+  if (comprehensive && !long_read) {
     Roaring final_u;
     for (int i = 0; i < v.size(); i++) {
       Roaring u_ = u;  // for union and shades and no-jump
@@ -84,6 +84,36 @@ void doStrandSpecificity(Roaring &u, const ProgramOptions::StrandType strand,
     u = final_u;
     return;
   }
+  if (long_read) {
+    // A fallback target need not occur in the first hit of the read.
+    const auto filter = [](Roaring& candidates, const auto& hits, bool forward) {
+      if (hits.empty()) {
+        return;
+      }
+      Roaring remaining = candidates;
+      Roaring compatible;
+      for (const auto& hit : hits) {
+        const auto& um = hit.first;
+        const auto& ec = um.getData()->ec[um.dist];
+        const Roaring observed = remaining & ec.getIndices();
+        for (const auto target : observed) {
+          const char sense = ec[target];
+          if (sense == 2 || (um.strand == static_cast<bool>(sense)) == forward) {
+            compatible.add(target);
+          }
+        }
+        remaining -= observed;
+        if (remaining.isEmpty()) {
+          break;
+        }
+      }
+      candidates = std::move(compatible);
+    };
+    filter(u, v, strand == ProgramOptions::StrandType::FR);
+    filter(u, v2, strand == ProgramOptions::StrandType::RF);
+    return;
+  }
+
   int p = -1;
   const_UnitigMap<Node> um;
   Roaring vtmp;
@@ -433,7 +463,7 @@ void MasterProcessor::update(const std::vector<uint32_t> &c, const std::vector<R
                              std::vector<std::pair<Roaring, std::string>> &ec_umi,
                              std::vector<std::pair<Roaring, std::string>> &new_ec_umi, int n,
                              std::vector<int> &flens, std::vector<double> &unmapped_list,
-                             std::vector<int> &flens_lr, std::vector<int> &flens_lr_c,
+                             std::vector<uint64_t> &flens_lr, std::vector<int> &flens_lr_c,
                              std::vector<int> &bias, const PseudoAlignmentBatch &pseudobatch,
                              std::vector<BUSData> &bv,
                              std::vector<std::pair<BUSData, Roaring>> newBP, int *bc_len,
@@ -513,43 +543,23 @@ void MasterProcessor::update(const std::vector<uint32_t> &c, const std::vector<R
       tlencount += local_tlencount;
     }
   }
-  if (opt.unmapped) {
-    if (opt.batch_mode) {
-      /***for (int i = 0; i < batchUnmapped_list[id].size(); i++) {
-        std::cerr << batchUnmapped_list[id][i] << "," << std::endl;
-        tc.unmapped_list.push_back(batchUnmapped_list[id][i]);
-     }***/
-      for (int i = 0; i < unmapped_list.size(); i++) {
-        // std::cerr << unmapped_list[i] << "," << std::endl;
-        tc.unmapped_list.push_back(unmapped_list[i]);
-      }
-    } else {
-      for (int i = 0; i < unmapped_list.size(); i++) {
-        tc.unmapped_list.push_back(unmapped_list[i]);
-      }
-    }
+  if (!unmapped_list.empty()) {
+    auto &ratios = opt.batch_mode ? batchUnmapped_list[id] : tc.unmapped_list;
+    constexpr size_t max_ratios = 1000000;
+    const auto n = std::min(unmapped_list.size(), max_ratios - ratios.size());
+    ratios.insert(ratios.end(), unmapped_list.begin(), unmapped_list.begin() + n);
   }
 
   if (!flens_lr.empty()) {
-    if (opt.batch_mode) {
-      auto &bflen_lr = batchFlens_lr[id];
-      auto &bflen_lr_c = batchFlens_lr_c[id];
-      auto &tcount = batchFlens_lr_c[id];
-      for (int i = 0; i < flens_lr.size(); i++) {
-        flens_lr[i] += bflen_lr[i];
-        flens_lr_c[i] += bflen_lr_c[i];
-        tcount[i] += bflen_lr_c[i];
-      }
-
-    } else {
-      auto &local_tlencount = flens_lr_c;
-      for (int i = 0; i < flens_lr.size(); i++) {
-        tc.flens_lr[i] += flens_lr[i];
-        tc.flens_lr_c[i] += flens_lr_c[i];
-        local_tlencount[i] += flens_lr_c[i];
-        tlencount += local_tlencount[i];
-      }
+    auto &lengths = opt.batch_mode ? batchFlens_lr[id] : tc.flens_lr;
+    auto &counts = opt.batch_mode ? batchFlens_lr_c[id] : tc.flens_lr_c;
+    int observations = 0;
+    for (size_t i = 0; i < flens_lr.size(); ++i) {
+      lengths[i] += flens_lr[i];
+      counts[i] += flens_lr_c[i];
+      observations += flens_lr_c[i];
     }
+    (opt.batch_mode ? tlencounts[id] : tlencount) += observations;
   }
 
   if (!bias.empty()) {
@@ -900,12 +910,22 @@ void MasterProcessor::outputFusion(const std::stringstream &o) {
   }
 }
 
-void MasterProcessor::outputNovel(const std::stringstream &o) {
-  std::string os = o.str();
-  if (!os.empty()) {
-    std::lock_guard<std::mutex> lock(this->writer_lock);
-    ofusion << os << "\n";
+void MasterProcessor::outputNovel(const char* reason,
+                                 const std::pair<const char*, int>& name,
+                                 const std::pair<const char*, int>& sequence,
+                                 const std::pair<const char*, int>& quality) {
+  std::lock_guard<std::mutex> lock(writer_lock);
+  onovel << '@';
+  onovel.write(name.first, name.second);
+  onovel << ' ' << reason << '\n';
+  onovel.write(sequence.first, sequence.second);
+  onovel << "\n+\n";
+  if (quality.second == sequence.second && quality.first != nullptr) {
+    onovel.write(quality.first, quality.second);
+  } else {
+    onovel << std::string(sequence.second, '!');
   }
+  onovel << '\n';
 }
 
 ReadProcessor::ReadProcessor(const KmerIndex &index, const ProgramOptions &opt,
@@ -980,7 +1000,7 @@ void ReadProcessor::operator()() {
         return;
       } else {
         batchSR.fetchSequences(buffer, bufsize, seqs, names, quals, flags, umis, readbatch_id,
-                               mp.opt.pseudobam);
+                               mp.opt.pseudobam || mp.opt.long_read);
       }
     } else {
       std::lock_guard<std::mutex> lock(mp.reader_lock);
@@ -990,7 +1010,7 @@ void ReadProcessor::operator()() {
       } else {
         // get new sequences
         mp.SR->fetchSequences(buffer, bufsize, seqs, names, quals, flags, umis, readbatch_id,
-                              mp.opt.pseudobam || mp.opt.fusion);
+                              mp.opt.pseudobam || mp.opt.fusion || mp.opt.long_read);
       }
 
       // release the reader lock
@@ -1013,6 +1033,8 @@ void ReadProcessor::processBuffer() {
   // set up thread variables
   std::vector<std::pair<const_UnitigMap<Node>, int32_t>> v1, v2;
   Roaring u, vtmp;
+  std::vector<LongReadModel::Evidence> evidence;
+  std::vector<LongReadModel::AuditRead> long_audit;
 
   v1.reserve(1000);
   v2.reserve(1000);
@@ -1021,19 +1043,9 @@ void ReadProcessor::processBuffer() {
   const char *s2 = 0;
   int l1, l2;
 
-  bool findFragmentLength;
-  if (mp.opt.long_read) {
-    findFragmentLength = (mp.tlencount < 1000000);
-  } else {
-    findFragmentLength = (mp.opt.fld == 0) && (mp.tlencount < 10000);
-  }
-  if (mp.opt.batch_mode) {
-    if (mp.opt.long_read) {
-      findFragmentLength = (mp.tlencount < 1000000);
-    } else {
-      findFragmentLength = (mp.opt.fld == 0) && (mp.tlencount < 10000);
-    }
-  }
+  const int length_count = (mp.opt.batch_mode ? mp.tlencounts[id] : mp.tlencount).load();
+  bool findFragmentLength = mp.opt.long_read ? length_count < 1000000
+                                            : mp.opt.fld == 0 && length_count < 10000;
 
   int flengoal = 0;
   flens.clear();
@@ -1042,9 +1054,9 @@ void ReadProcessor::processBuffer() {
   flens_lr_c.clear();
   if (findFragmentLength) {
     if (mp.opt.long_read) {
-      flengoal = (1000000 - mp.tlencount);
+      flengoal = 1000000 - length_count;
     } else {
-      flengoal = (10000 - mp.tlencount);
+      flengoal = 10000 - length_count;
     }
     if (flengoal <= 0) {
       findFragmentLength = false;
@@ -1075,6 +1087,7 @@ void ReadProcessor::processBuffer() {
 
   // actually process the sequences
   for (int i = 0; i < seqs.size(); i++) {
+    size_t scored_index = LongReadModel::unscored;
     s1 = seqs[i].first;
     l1 = seqs[i].second;
     if (paired) {
@@ -1090,31 +1103,70 @@ void ReadProcessor::processBuffer() {
 
     // process read
 
-    bool novel = false;
-    double unmapped_r = 0;
+    bool exceeds_threshold = false;
+    bool rescued = false;
+    bool weak_read_body = false;
+    Roaring expanded_targets;
+    double unmatched_kmer_fraction = 0.0;
     if (mp.opt.long_read) {
-      unmapped_r = index.match_long(s1, l1, v1, !paired);
-      // std::cerr << unmapped_r << "," << std::endl;
-      novel = (unmapped_r > mp.opt.threshold * l1);
+      const double unmapped_ratio = index.match_long(s1, l1, v1);
+      unmatched_kmer_fraction = unmapped_ratio;
+      if (mp.opt.unmapped) {
+        unmapped_list.push_back(unmapped_ratio);
+      }
+      exceeds_threshold = mp.opt.threshold >= 0 && unmapped_ratio > mp.opt.threshold;
+      if (!exceeds_threshold) {
+        const auto strand = mp.opt.strand_specific ? mp.opt.strand
+                                                  : ProgramOptions::StrandType::None;
+        rescued = tc.selectLongReadTargets(s1, l1, unmapped_ratio, mp.opt.threshold < 0,
+                                           strand, v1, v2, u);
+        const bool recover_competitors = mp.opt.platform == "ONT" ||
+            ((mp.opt.platform.empty() || mp.opt.platform == "PACBIO") && mp.opt.long_model != "sequence");
+        if (mp.long_read_model && recover_competitors &&
+            mp.opt.threshold < 0 &&
+            !mp.opt.strand_specific && index.d_list.empty() && !index.use_shade &&
+            u.cardinality() > 0 && u.cardinality() <= 16) {
+          u_map_<uint32_t, uint32_t> support;
+          for (const auto& hit : v1) {
+            const auto& ec = hit.first.getData()->ec[hit.first.dist].getIndices();
+            if (ec.cardinality() > 64) continue;
+            for (const auto target : ec) support[target] += hit.first.len;
+          }
+          uint32_t best = 0;
+          for (const auto& entry : support) best = std::max(best, entry.second);
+          if (best >= 16) {
+            Roaring competitors;
+            for (const auto& entry : support) {
+              if (entry.second >= 0.70 * best && !u.contains(entry.first)) {
+                competitors.add(entry.first);
+              }
+            }
+            if (!competitors.isEmpty() && competitors.cardinality() <= 12) {
+              expanded_targets = (u | competitors) & index.onlist_sequences;
+            }
+          }
+          // Sparse long anchors can give a short matching segment the
+          // entire class. Retain well-supported shorter-seed alternatives
+          // for the same calibrated, read-specific fit.
+          if (unmapped_ratio >= 0.50) {
+            const auto competitors = index.matchLongReadSeeds(s1, l1, mp.opt.min_range, strand) - u;
+            if (!competitors.isEmpty() && competitors.cardinality() <= 8) {
+              expanded_targets |= (u | competitors) & index.onlist_sequences;
+            }
+          }
+        }
+      }
     } else {
       index.match(s1, l1, v1, !paired);
-    }
-
-    if (paired) {
-      index.match(s2, l2, v2, !paired);
-    }
-
-    // collect the target information
-    int r = 0;
-    if (mp.opt.long_read) {
-      r = tc.modeKmers(v1, v2, !paired, u);
-    } else {
-      r = tc.intersectKmers(v1, v2, !paired, u);
+      if (paired) {
+        index.match(s2, l2, v2, !paired);
+      }
+      tc.intersectKmers(v1, v2, !paired, u);
     }
     // Mask out off-listed kmers
     u &= index.onlist_sequences;
 
-    if (u.isEmpty()) {
+    if (u.isEmpty() && !exceeds_threshold) {
       if (mp.opt.fusion && !(v1.empty() || v2.empty())) {
         // make sure that none of the d-list k-mers mapped
         bool findFusion = true;
@@ -1144,17 +1196,9 @@ void ReadProcessor::processBuffer() {
           searchFusion(index, mp.opt, tc, mp, n1, s1, v1, n2, s2, v2, paired);
         }
       }
-      novel = true;
     }
 
-    if (mp.opt.long_read && (r == -1 || u.isEmpty()) && mp.opt.unmapped) {
-      std::stringstream ss;
-      std::string s(s1);
-      s = "@unmapped\n" + s;
-      ss << s;
-      mp.outputNovel(ss);
-    }
-
+    const bool novel = exceeds_threshold || u.isEmpty();
     /* --  possibly modify the pseudoalignment  -- */
     if (!novel || !mp.opt.long_read) {
       // If we have paired end reads where one end maps or single end reads, check if some
@@ -1209,7 +1253,7 @@ void ReadProcessor::processBuffer() {
         }
       }
 
-      if (mp.opt.strand_specific && !u.isEmpty()) {
+      if (mp.opt.strand_specific && !rescued && !u.isEmpty()) {
         bool comprehensive = false;
         if (mp.opt.do_union || mp.opt.no_jump) {
           comprehensive = true;
@@ -1219,11 +1263,37 @@ void ReadProcessor::processBuffer() {
           comprehensive = true;
         }
         // End Shading
-        doStrandSpecificity(u, mp.opt.strand, v1, v2, comprehensive);
+        doStrandSpecificity(u, mp.opt.strand, v1, v2, comprehensive, mp.opt.long_read);
+      }
+
+      if (mp.long_read_model && mp.opt.threshold < 0 && unmatched_kmer_fraction > 0.8 &&
+          index.d_list.empty() && !index.use_shade && !u.isEmpty() &&
+          !mp.long_read_model->hasReadBodySupport(s1, l1, u)) {
+        if (expanded_targets.cardinality() > u.cardinality() &&
+            mp.long_read_model->hasReadBodySupport(s1, l1, expanded_targets - u)) {
+          u = std::move(expanded_targets);
+        } else {
+          u = Roaring();
+          weak_read_body = true;
+        }
       }
 
       // find the ec
       if (!u.isEmpty()) {
+        if (mp.long_read_model) {
+          auto scored = mp.long_read_model->score(s1, l1, u);
+          if (expanded_targets.cardinality() > u.cardinality()) {
+            auto expanded = mp.long_read_model->score(s1, l1, expanded_targets, true);
+            if (!expanded.empty()) {
+              scored.expansion.reset(new LongReadModel::Evidence(std::move(expanded)));
+              scored.original_targets = u;
+            }
+          }
+          if (!scored.empty()) {
+            scored_index = evidence.size();
+            evidence.push_back(std::move(scored));
+          }
+        }
         std::lock_guard<std::mutex> lock(mp.transfer_locks[local_id]);
 
         // count the pseudoalignment
@@ -1260,15 +1330,12 @@ void ReadProcessor::processBuffer() {
         }
 
         if (mp.opt.long_read) {
-          if (findFragmentLength && flengoal > 0 && u.cardinality() == 1 && !v1.empty()) {
+          if (findFragmentLength && flengoal > 0 && u.cardinality() == 1) {
             for (auto tr : u) {
               flens_lr[tr] += l1;
               flens_lr_c[tr]++;
               flengoal--;
             }
-          }
-          if (findFragmentLength && mp.opt.unmapped) {
-            unmapped_list.push_back(unmapped_r);
           }
         }
       }
@@ -1284,8 +1351,9 @@ void ReadProcessor::processBuffer() {
           info.k1pos = -1;
           info.k2pos = -1;
           if (!info.r1empty) {
-            auto res = findFirstMappingKmer(v1);
+            auto res = findFirstMappingKmer(v1, mp.opt.long_read ? &u : nullptr);
             info.k1pos = res.second;
+            info.r1empty = info.k1pos < 0;
           }
           if (!info.r2empty) {
             auto res = findFirstMappingKmer(v2);
@@ -1297,30 +1365,24 @@ void ReadProcessor::processBuffer() {
         pseudobatch.aln.push_back(std::move(info));
       }
 
-    } else {  // now address reads that are considered novel and need to be written to novel fastq
-              // and processed later.
-
-      if (mp.opt.pseudobam) {
-        PseudoAlignmentInfo info;
-        info.id = (paired) ? (i / 2) : i;  // read id
-        info.paired = paired;
-        
-        pseudobatch.aln.push_back(std::move(info));
-      }
-
-      std::stringstream ss;
-      if (u.isEmpty()) {
-        std::string s(s1);
-        s = "@novel_disjointIntersect\n" + s;
-        ss << s;
-        mp.outputNovel(ss);
-      } else {
-        std::string s(s1);
-        s = "@novel_tooManyEmptyKmers\n" + s;
-        ss << s;
-        mp.outputNovel(ss);
-      }
+    } else if (mp.opt.pseudobam) {
+      PseudoAlignmentInfo info;
+      info.id = i;
+      info.paired = false;
+      pseudobatch.aln.push_back(std::move(info));
     }
+    if (mp.opt.long_read && u.isEmpty()) {
+      const char* reason = exceeds_threshold ? "too_many_unmapped_kmers" :
+                           weak_read_body ? "insufficient_read_body_support" : "unmapped";
+      mp.outputNovel(reason, names[i], seqs[i], quals[i]);
+    }
+    if (mp.opt.long_audit) {
+      long_audit.push_back({std::string(names[i].first, names[i].second),
+                            std::move(u), scored_index, unmatched_kmer_fraction});
+    }
+  }
+  if (!evidence.empty() || !long_audit.empty()) {
+    mp.long_read_model->add(evidence, long_audit);
   }
 }
 
@@ -1437,7 +1499,7 @@ void BUSProcessor::operator()() {
         continue;
       } else {
         mp.FSRs[SRindex].fetchSequences(buffer, bufsize, seqs, names, quals, flags, umis,
-                                        readbatch_id, mp.opt.pseudobam,
+                                        readbatch_id, mp.opt.pseudobam || mp.opt.long_read,
                                         mp.opt.busOptions.keep_fastq_comments);
       }
     } else if (mp.opt.bus_mode && mp.parallel_bus_read) {
@@ -1453,7 +1515,7 @@ void BUSProcessor::operator()() {
         continue;
       }
       mp.FSRs[i].fetchSequences(buffer, bufsize, seqs, names, quals, flags, umis, readbatch_id,
-                                mp.opt.pseudobam || mp.opt.fusion,
+                                mp.opt.pseudobam || mp.opt.fusion || mp.opt.long_read,
                                 mp.opt.busOptions.keep_fastq_comments);
     } else {
       std::lock_guard<std::mutex> lock(mp.reader_lock);
@@ -1463,7 +1525,7 @@ void BUSProcessor::operator()() {
       } else {
         // get new sequences
         mp.SR->fetchSequences(buffer, bufsize, seqs, names, quals, flags, umis, readbatch_id,
-                              mp.opt.pseudobam || mp.opt.fusion,
+                              mp.opt.pseudobam || mp.opt.fusion || mp.opt.long_read,
                               mp.opt.busOptions.keep_fastq_comments);
       }
       // release the reader lock
@@ -1506,30 +1568,19 @@ void BUSProcessor::processBuffer() {
     bulk_like = false;  // UMI is actually in FASTQ header
   }
 
-  auto &tcount = mp.tlencount;
-  if (mp.opt.batch_mode) {
-    tcount = mp.tlencounts[id];
-  }
-  bool findFragmentLength = tcount < 10000 && busopt.paired;
-  if (busopt.long_read) {
-    findFragmentLength = tcount < 1000000;
-  }
-  if (mp.opt.batch_mode) {
-    if (busopt.long_read) {
-      findFragmentLength = (mp.tlencount < 1000000);
-    }
-  }
+  const int length_count = (mp.opt.batch_mode ? mp.tlencounts[id] : mp.tlencount).load();
+  bool findFragmentLength = busopt.long_read ? length_count < 1000000
+                                            : busopt.paired && length_count < 10000;
 
   int flengoal = 0;
   flens.clear();
-  // unmapped_list.clear();
   flens_lr.clear();
   flens_lr_c.clear();
   if (findFragmentLength) {
     if (busopt.long_read) {
-      flengoal = (1000000 - tcount);
+      flengoal = 1000000 - length_count;
     } else {
-      flengoal = (10000 - tcount);
+      flengoal = 10000 - length_count;
     }
     if (flengoal <= 0) {
       findFragmentLength = false;
@@ -1658,45 +1709,50 @@ void BUSProcessor::processBuffer() {
       }
     }
 
-    size_t seqlen = 0;
-    size_t seqlen2 = 0;
+    int seqlen = 0;
+    int seqlen2 = 0;
+    const auto getSequence = [&](const BUSOptionSubstr& part, const char*& data, int& length) {
+      const int start = ignore_umi && busopt.umi[0].fileno == part.fileno
+          ? busopt.umi[0].start - taglen : part.start;
+      const int stop = part.stop == 0 ? l[part.fileno] : part.stop;
+      if (start < 0 || stop < start || stop > l[part.fileno]) {
+        return false;
+      }
+      data = s[part.fileno] + start;
+      length = stop - start;
+      return true;
+    };
     if (singleSeq) {
-      int seqstart =
-          (ignore_umi && busopt.umi[0].fileno == seqopt.fileno ? busopt.umi[0].start - taglen
-                                                               : seqopt.start);
-      seq = s[seqopt.fileno] + seqstart;
-      seqlen = (seqopt.stop == 0) ? l[seqopt.fileno] - seqstart : seqopt.stop - seqstart;
+      if (!getSequence(seqopt, seq, seqlen)) {
+        continue;
+      }
     } else if (busopt.paired) {
-      const auto &sopt1 = busopt.seq[0];
-      const auto &sopt2 = busopt.seq[1];
-      int seqstart1 =
-          (ignore_umi && busopt.umi[0].fileno == sopt1.fileno ? busopt.umi[0].start - taglen
-                                                              : sopt1.start);
-      int seqstart2 =
-          (ignore_umi && busopt.umi[0].fileno == sopt2.fileno ? busopt.umi[0].start - taglen
-                                                              : sopt2.start);
-      int cplen1 = (sopt1.stop == 0) ? l[sopt1.fileno] - seqstart1 : sopt1.stop - seqstart1;
-      int cplen2 = (sopt2.stop == 0) ? l[sopt2.fileno] - seqstart2 : sopt2.stop - seqstart2;
-      seq = s[sopt1.fileno] + seqstart1;
-      seq2 = s[sopt2.fileno] + seqstart2;
-      seqlen = cplen1;
-      seqlen2 = cplen2;
-      if (!check_tag_sequence) {  // We have paired-end reads unrelated to tag
+      if (!getSequence(busopt.seq[0], seq, seqlen) ||
+          !getSequence(busopt.seq[1], seq2, seqlen2)) {
+        continue;
+      }
+      if (!check_tag_sequence) {
         getFragLenIfPaired = true;
         doStrandSpecificityIfPossible = true;
       }
     } else {
       seqbuffer.clear();
-      for (int j = 0; j < busopt.seq.size(); j++) {
-        const auto &sopt = busopt.seq[j];
-        int seqstart =
-            (ignore_umi && busopt.umi[0].fileno == sopt.fileno ? busopt.umi[0].start - taglen
-                                                               : sopt.start);
-        int cplen = (sopt.stop == 0) ? l[sopt.fileno] - seqstart : sopt.stop - seqstart;
-        seqbuffer.append(s[sopt.fileno] + seqstart, cplen);
-        seqbuffer.push_back('N');
+      bool valid = true;
+      for (const auto& part : busopt.seq) {
+        const char* data;
+        int length;
+        if (!getSequence(part, data, length)) {
+          valid = false;
+          break;
+        }
+        if (!seqbuffer.empty()) {
+          seqbuffer.push_back('N');
+        }
+        seqbuffer.append(data, length);
       }
-      seqbuffer.push_back(0);
+      if (!valid) {
+        continue;
+      }
       seq = seqbuffer.c_str();
       seqlen = seqbuffer.size();
     }
@@ -1758,12 +1814,15 @@ void BUSProcessor::processBuffer() {
     bool match_partial = !busopt.paired && !index.dfk_onlist && !busopt.aa;
 
     bool novel = false;
-    double unmapped_r = 0;
+    bool rescued = false;
+    double unmapped_ratio = 0.0;
     if (mp.opt.long_read) {
-      unmapped_r = index.match_long(seq, seqlen, v, match_partial, busopt.aa);
-      // std::cerr << unmapped_r << "," << std::endl;
-      unmapped_list.push_back(unmapped_r);
-      novel = (unmapped_r > mp.opt.threshold * seqlen);
+      unmapped_ratio = index.match_long(seq, seqlen, v, busopt.aa);
+      if (mp.opt.unmapped) {
+        unmapped_list.push_back(unmapped_ratio);
+      }
+      const double threshold = busopt.aa && mp.opt.threshold < 0 ? 0.8 : mp.opt.threshold;
+      novel = threshold >= 0 && unmapped_ratio > threshold;
     } else {
       index.match(seq, seqlen, v, match_partial, busopt.aa);
     }
@@ -1775,8 +1834,7 @@ void BUSProcessor::processBuffer() {
     }
 
     // process frames for commafree (to do: extend to paired-end reads)
-    int r = 0;
-    if (busopt.aa) {
+    if (!novel && busopt.aa) {
       // initiate equivalence classes
       std::vector<std::pair<const_UnitigMap<Node>, int>> v3, v4, v5, v6, v7;
       v3.reserve(1000);
@@ -1796,7 +1854,7 @@ void BUSProcessor::processBuffer() {
 
       // get reverse complement of seq
       // const char * to string
-      std::string com_seq(seq);
+      std::string com_seq(seq, seqlen);
       // transform comseq to its reverse complement
       com_seq = revcomp(std::move(com_seq));
       // string to const char *
@@ -1816,22 +1874,16 @@ void BUSProcessor::processBuffer() {
 
       // intersect set of equivalence classes for each frame
       // NOTE: intersectKmers is called again further up. to-do: Do I need to modify that too?
-      r = tc.intersectKmersCFC(v, v3, v4, v5, v6, v7, u);
-    } else {
-      // collect the target information
+      tc.intersectKmersCFC(v, v3, v4, v5, v6, v7, u);
+    } else if (!novel) {
       if (mp.opt.long_read) {
-        r = tc.modeKmers(v, v2, !busopt.paired, u);
+        const auto strand = mp.opt.strand_specific && doStrandSpecificityIfPossible
+            ? mp.opt.strand : ProgramOptions::StrandType::None;
+        rescued = tc.selectLongReadTargets(seq, seqlen, unmapped_ratio,
+                                           mp.opt.threshold < 0, strand, v, v2, u);
       } else {
-        r = tc.intersectKmers(v, v2, !busopt.paired, u);
+        tc.intersectKmers(v, v2, !busopt.paired, u);
       }
-    }
-
-    if (mp.opt.long_read && (r == -1 || u.isEmpty()) && mp.opt.unmapped) {
-      std::stringstream ss;
-      std::string s(seq);
-      s = "@unmapped\n" + s;
-      ss << s;
-      mp.outputNovel(ss);
     }
 
     if (!novel || !mp.opt.long_read) {
@@ -1849,7 +1901,7 @@ void BUSProcessor::processBuffer() {
         }
       }
 
-      if (doStrandSpecificityIfPossible && mp.opt.strand_specific &&
+      if (doStrandSpecificityIfPossible && mp.opt.strand_specific && !rescued &&
           !u.isEmpty()) {  // Strand-specificity
         bool comprehensive = false;
         if (mp.opt.do_union || mp.opt.no_jump) {
@@ -1860,7 +1912,7 @@ void BUSProcessor::processBuffer() {
           comprehensive = true;
         }
         // End Shading
-        doStrandSpecificity(u, mp.opt.strand, v, v2, comprehensive);
+        doStrandSpecificity(u, mp.opt.strand, v, v2, comprehensive, mp.opt.long_read);
       }
 
       // find the ec
@@ -1890,15 +1942,12 @@ void BUSProcessor::processBuffer() {
         }
 
         if (mp.opt.long_read) {
-          if (findFragmentLength && flengoal > 0 && u.cardinality() == 1 && !v.empty()) {
+          if (findFragmentLength && flengoal > 0 && u.cardinality() == 1) {
             for (auto tr : u) {
               flens_lr[tr] += seqlen;
               flens_lr_c[tr]++;
               flengoal--;
             }
-          }
-          if (findFragmentLength && mp.opt.unmapped) {
-            unmapped_list.push_back(unmapped_r);
           }
         }
 
@@ -1921,20 +1970,17 @@ void BUSProcessor::processBuffer() {
           bv.push_back(b);
         }
       }
-    } else {
-      // now address reads that are considered novel and need to be written to novel fastq and
-      // processed later.
-      std::stringstream ss;
-      if (u.isEmpty()) {
-        std::string s(seq);
-        s = "@novel_disjointIntersect\n" + s;
-        ss << s;
-        mp.outputNovel(ss);
-      } else {
-        std::string s(seq);
-        s = "@novel_tooManyEmptyKmers\n" + s;
-        ss << s;
-        mp.outputNovel(ss);
+    }
+
+    if (mp.opt.long_read &&
+        (novel || (u.isEmpty() && (mp.opt.unmapped || mp.opt.threshold < 0)))) {
+      const char* reason = novel ? "too_many_unmapped_kmers" : "unmapped";
+      for (int j = 0; j < jmax; ++j) {
+        if ((!bam || j == 1) && std::any_of(busopt.seq.begin(), busopt.seq.end(),
+                        [j](const BUSOptionSubstr& part) { return part.fileno == j; })) {
+          const auto source = i - incf + j;
+          mp.outputNovel(reason, names[source], seqs[source], quals[source]);
+        }
       }
     }
 
@@ -1947,8 +1993,9 @@ void BUSProcessor::processBuffer() {
       info.UMI = check_tag_sequence ? umi_binary : stringToBinary(umi, ulen, f);
       if (!u.isEmpty()) {
         info.r1empty = v.empty();
-        auto res = findFirstMappingKmer(v);
+        auto res = findFirstMappingKmer(v, mp.opt.long_read ? &u : nullptr);
         info.k1pos = res.second;
+        info.r1empty = info.k1pos < 0;
         info.k2pos = -1;
         if (busopt.paired) {
           info.r2empty = v2.empty();
@@ -3426,28 +3473,32 @@ bool FastqSequenceReader::fetchSequences(char *buf, const int limit,
           bufpos += l[i] + 1;
           seqs.emplace_back(pi, l[i]);
 
+          if (full) {
+            if (seq[i]->qual.s && seq[i]->qual.l == l[i]) {
+              pi = buf + bufpos;
+              memcpy(pi, seq[i]->qual.s, l[i] + 1);
+              bufpos += l[i] + 1;
+              quals.emplace_back(pi, l[i]);
+            } else {
+              pi = buf + bufpos;
+              std::fill_n(pi, l[i], '!');
+              pi[l[i]] = '\0';
+              bufpos += l[i] + 1;
+              quals.emplace_back(pi, l[i]);
+            }
+          }
+
           if (full && !comments) {
-            pi = buf + bufpos;
-            memcpy(pi, seq[i]->qual.s, l[i] + 1);
-            bufpos += l[i] + 1;
-            quals.emplace_back(pi, l[i]);
             pi = buf + bufpos;
             memcpy(pi, seq[i]->name.s, nl[i] + 1);
             bufpos += nl[i] + 1;
             names.emplace_back(pi, nl[i]);
           } else if (full && comments) {
             pi = buf + bufpos;
-            memcpy(pi, seq[i]->qual.s, l[i] + 1);
-            bufpos += l[i] + 1;
-            quals.emplace_back(pi, l[i]);
-            pi = buf + bufpos;
-            memcpy(pi, seq[i]->name.s, (nl[i] - (seq[i]->comment.l + 1)));
-            names.emplace_back(pi, (nl[i] - (seq[i]->comment.l + 1)));
-            bufpos += (nl[i] - (seq[i]->comment.l + 1));
-            pi = buf + bufpos;
-            const char *blank_space = " ";
-            memcpy(pi, blank_space, 1);
-            bufpos += 1;
+            memcpy(pi, seq[i]->name.s, seq[i]->name.l);
+            names.emplace_back(pi, seq[i]->name.l);
+            bufpos += seq[i]->name.l;
+            buf[bufpos++] = ' ';
             pi = buf + bufpos;
             memcpy(pi, seq[i]->comment.s, seq[i]->comment.l + 1);
             bufpos += seq[i]->comment.l + 1;
@@ -3546,6 +3597,10 @@ bool BamSequenceReader::fetchSequences(char *buf, const int limit,
   read_id = readbatch_id;  // copy now because we are inside a lock
   seqs.clear();
   flags.clear();
+  if (full) {
+    names.clear();
+    quals.clear();
+  }
 
   int bufpos = 0;
   while (true) {
@@ -3556,7 +3611,11 @@ bool BamSequenceReader::fetchSequences(char *buf, const int limit,
     // the file is open and we have read into seq1 and seq2
     if (err >= 0) {
       if (!(rec->core.flag & BAM_FSECONDARY)) {  // record is primary alignment
+        const int name_length = full ? std::strlen(bam_get_qname(rec)) : 0;
         int bufadd = l_seq + l_bc + l_umi + 2;
+        if (full) {
+          bufadd += name_length + l_seq + 2;
+        }
         // fits into the buffer
         if (bufpos + bufadd < limit) {
           char *pi;
@@ -3582,6 +3641,23 @@ bool BamSequenceReader::fetchSequences(char *buf, const int limit,
           }
           buf[bufpos++] = '\0';
           seqs.emplace_back(pi, l_seq);
+
+          if (full) {
+            names.emplace_back(nullptr, 0);  // Barcode/UMI entry has no FASTQ record.
+            quals.emplace_back(nullptr, 0);
+            pi = buf + bufpos;
+            memcpy(pi, bam_get_qname(rec), name_length + 1);
+            names.emplace_back(pi, name_length);
+            bufpos += name_length + 1;
+            pi = buf + bufpos;
+            const auto* qualities = bam_get_qual(rec);
+            for (int i = 0; i < l_seq; ++i) {
+              pi[i] = qualities[i] == 0xff ? '!' : qualities[i] + 33;
+            }
+            pi[l_seq] = '\0';
+            quals.emplace_back(pi, l_seq);
+            bufpos += l_seq + 1;
+          }
 
         } else {
           return true;  // read it next time

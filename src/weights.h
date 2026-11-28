@@ -19,6 +19,12 @@ std::vector<double> get_frag_len_means(const std::vector<uint32_t>& lengths,
     const std::vector<double>& mean_frag_len_trunc);
 
 // XXX: DEPRECATED. See overloaded function below.
+// Per-target long-read effective lengths from uniquely mapped read lengths.
+std::vector<double> long_read_eff_lens(const KmerIndex& index,
+                                      const std::vector<uint64_t>& lengths,
+                                      const std::vector<uint32_t>& counts,
+                                      bool shrink = false);
+
 std::vector<double> calc_eff_lens(const std::vector<uint32_t>& lengths, double mean);
 
 // @param lengths the lengths of all the targets

@@ -14,6 +14,7 @@ endif()
 add_compile_options(-Wno-subobject-linkage) # Suppress bifrost warning
 
 add_library(kallisto_core ${sources} ${headers})
+add_dependencies(kallisto_core bifrost)
 target_include_directories(kallisto_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(kallisto main.cpp ${sources} ${headers})

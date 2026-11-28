@@ -3,6 +3,7 @@
 #include <ctype.h>
 
 #include <algorithm>
+#include <bitset>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -1812,6 +1813,7 @@ void KmerIndex::match(const char* s, int l, std::vector<std::pair<const_UnitigMa
     // translate nucleotide sequence to comma-free code (cfc)
     s_string = nn_to_cfc(s, l);
     s = s_string.c_str();
+    l = s_string.size();
 
     // if (countNonNN > 0) {
     //   std::cerr << "[warning] found " << countNonNN << " non-standard nucleotides in the input
@@ -1821,7 +1823,7 @@ void KmerIndex::match(const char* s, int l, std::vector<std::pair<const_UnitigMa
     // ::countNonNN = 0;
   }
 
-  KmerIterator kit(s), kit_end;
+  KmerIterator kit(s, l), kit_end;
   bool backOff = false;
   int nextPos = 0;  // nextPosition to check
   Roaring rtmp;
@@ -2025,7 +2027,7 @@ void KmerIndex::match(const char* s, int l, std::vector<std::pair<const_UnitigMa
   }
 
   // D-list:
-  KmerIterator kit_dlist(s);
+  KmerIterator kit_dlist(s, l);
   if (d_list.size() > 0 && (v.size() > 0 || !partial)) {
     for (int i = 0; kit_dlist != kit_end; ++i, ++kit_dlist) {
       // need to check it
@@ -2038,263 +2040,213 @@ void KmerIndex::match(const char* s, int l, std::vector<std::pair<const_UnitigMa
   }
 }
 
-// use:  match_long(s,l,v)
-// pre:  v is initialized
-// post: v contains all equiv classes for the k-mers in s
+namespace {
+constexpr int long_read_seed_length = 15;
+constexpr int min_seed_anchors = 3;
+constexpr int max_seed_colors = 64;
+constexpr uint32_t seed_mask = (1u << (2 * long_read_seed_length)) - 1;
+
+template <typename Visitor>
+void visitLongReadSeeds(const char* sequence, int length, Visitor visit) {
+  uint32_t forward = 0;
+  uint32_t reverse = 0;
+  int valid = 0;
+  for (int i = 0; i < length; ++i) {
+    uint32_t base;
+    switch (sequence[i] & 0xDF) {
+      case 'A': base = 0; break;
+      case 'C': base = 1; break;
+      case 'G': base = 2; break;
+      case 'T': base = 3; break;
+      default: valid = 0; continue;
+    }
+    forward = ((forward << 2) | base) & seed_mask;
+    reverse = (reverse >> 2) | ((3 - base) << (2 * (long_read_seed_length - 1)));
+    if (valid < long_read_seed_length) {
+      ++valid;
+    }
+    if (valid == long_read_seed_length) {
+      const uint32_t key = std::min(forward, reverse);
+      // Retain the same quarter of 15-mers on both strands.
+      if ((key * 0x9e3779b1u) >> 30 == 0) {
+        visit(key, i + 1 - long_read_seed_length, reverse < forward);
+      }
+    }
+  }
+}
+
+bool informativeLongReadSeed(uint32_t seed) {
+  std::bitset<16> pairs;
+  for (int i = 1; i < long_read_seed_length; ++i, seed >>= 2) {
+    pairs.set(seed & 15);
+  }
+  return pairs.count() >= 5;
+}
+}
+
+void KmerIndex::buildLongReadSeedIndex(const ProgramOptions& opt) {
+  if (!opt.long_read || opt.threshold >= 0 || k <= long_read_seed_length || opt.aa ||
+      opt.pseudobam || opt.genomebam || opt.fusion || opt.bias || opt.fld != 0.0 ||
+      ((opt.bus_mode || opt.batch_mode) && opt.busOptions.paired)) {
+    return;
+  }
+
+  for (const auto& unitig : static_cast<const CompactedDBG<Node>&>(dbg)) {
+    const std::string sequence = unitig.referenceUnitigToString();
+    const auto& colors = unitig.getData()->ec;
+    for (size_t begin = 0; begin < unitig.len;) {
+      const auto block = colors.get_block_at(begin);
+      const auto& color = colors[begin];
+      const auto& targets = color.getIndices();
+      const auto num_targets = targets.cardinality();
+      if (num_targets > 0 && num_targets <= max_seed_colors && targets.intersect(onlist_sequences)) {
+        const auto color_id = long_read_colors_.size();
+        long_read_colors_.push_back(&color);
+        visitLongReadSeeds(sequence.data() + begin, block.second - begin + k - 1,
+            [&](uint32_t key, int, bool reverse) {
+              if (informativeLongReadSeed(key)) {
+                long_read_seeds_.push_back((static_cast<uint64_t>(key) << 32) |
+                                           (color_id << 1) | reverse);
+              }
+            });
+      }
+      begin = block.second;
+    }
+  }
+  std::sort(long_read_seeds_.begin(), long_read_seeds_.end());
+  long_read_seeds_.erase(std::unique(long_read_seeds_.begin(), long_read_seeds_.end()),
+                         long_read_seeds_.end());
+}
+
+Roaring KmerIndex::matchLongReadSeeds(const char* sequence, int length, int min_range,
+                                    ProgramOptions::StrandType strand) const {
+  if (long_read_seeds_.empty() || length < min_seed_anchors * long_read_seed_length) {
+    return {};
+  }
+  struct Support {
+    int hits = 0;
+    int anchors = 0;
+    int first = -1;
+    int last = -1;
+    int last_anchor = -long_read_seed_length;
+  };
+  // Key the evidence by transcript and read orientation.
+  u_map_<uint64_t, Support> votes;
+  visitLongReadSeeds(sequence, length, [&](uint32_t seed, int pos, bool reverse) {
+    const uint64_t key = static_cast<uint64_t>(seed) << 32;
+    const auto begin = std::lower_bound(long_read_seeds_.begin(), long_read_seeds_.end(), key);
+    auto end = begin;
+    while (end != long_read_seeds_.end() && (*end >> 32) == seed) {
+      if (end - begin == max_seed_colors) {
+        return;
+      }
+      ++end;
+    }
+    for (auto entry = begin; entry != end; ++entry) {
+      const uint32_t color_key = static_cast<uint32_t>(*entry);
+      const auto& color = *long_read_colors_[color_key >> 1];
+      const bool same_strand = reverse == bool(color_key & 1);
+      for (const auto target : color.getIndices()) {
+        if (!onlist_sequences.contains(target) || (use_shade && shade_sequences.contains(target))) {
+          continue;
+        }
+        const char sense = color[target];
+        for (bool forward : {false, true}) {
+          if ((sense != 2 && (same_strand == bool(sense)) != forward) ||
+              (strand == ProgramOptions::StrandType::FR && !forward) ||
+              (strand == ProgramOptions::StrandType::RF && forward)) {
+            continue;
+          }
+          auto& support = votes[(static_cast<uint64_t>(target) << 1) | forward];
+          if (support.last != pos) {
+            ++support.hits;
+            support.last = pos;
+            if (support.first < 0) {
+              support.first = pos;
+            }
+            if (pos - support.last_anchor >= long_read_seed_length) {
+              ++support.anchors;
+              support.last_anchor = pos;
+            }
+          }
+        }
+      }
+    }
+  });
+
+  Roaring targets;
+  int best = 0;
+  for (const auto& entry : votes) {
+    const auto& support = entry.second;
+    if (support.anchors < min_seed_anchors ||
+        support.last - support.first + long_read_seed_length < min_range) {
+      continue;
+    }
+    if (support.hits > best) {
+      targets = Roaring();
+      best = support.hits;
+    }
+    if (support.hits == best) {
+      targets.add(entry.first >> 1);
+    }
+  }
+  return targets;
+}
+
 double KmerIndex::match_long(const char* s, int l,
-                             std::vector<std::pair<const_UnitigMap<Node>, int>>& v, bool partial,
+                             std::vector<std::pair<const_UnitigMap<Node>, int>>& v,
                              bool cfc) const {
-  const Node* n;
-  double unmapped_ratio;
-
-  std::string s_string;
-  if (cfc) {
-    // translate nucleotide sequence to comma-free code (cfc)
-    s_string = nn_to_cfc(s, l);
-    s = s_string.c_str();
+  if (l < k) {
+    return 1.0;
   }
-  int empty_count = 0;
-
-  Roaring rtmp;
-  KmerIterator kit(s), kit_end;
-  size_t proc = 0;
-  while (kit != kit_end) {  // should be + 2?
-    if (proc < l - k) {
-      const_UnitigMap<Node> umU = dbg.findUnitig(s, proc, l);
-      if (!umU.isEmpty) {
-        int numK = 0;
-        do {
-          v.push_back({umU, proc});
-          numK++;
-        } while (numK < int(umU.len / k));
-      }
-    }
-
-    const_UnitigMap<Node> um = dbg.find(kit->first);
-    // const_UnitigMap<Node> um = dbg.findUnitig(s, proc, l);
-
-    n = um.getData();
-
-    int pos = kit->second;
-    if (um.isEmpty) {
-      empty_count++;
-    } else {
-      if (partial) {
-        if (rtmp.isEmpty()) {
-          const auto& rtmp2 = um.getData()->ec[um.dist].getIndices();
-          if (!rtmp2.isEmpty()) {
-            rtmp = std::move(rtmp2);
-          }
-        } else {
-          const auto& rtmp2 = um.getData()->ec[um.dist].getIndices();
-          if (!rtmp2.isEmpty()) {
-            rtmp &= rtmp2;
-          }
-          if (rtmp.isEmpty()) {
-            v.clear();
-            unmapped_ratio = (double)empty_count / (double)(l - k);
-            return unmapped_ratio;
-          }
-        }
-      }
-
-      v.push_back({um, kit->second});
-
-      // Find start and end of O.G. kallisto contig w.r.t. the bifrost-kallisto
-      // unitig
-      size_t contig_start = 0, contig_length = um.size - k + 1;
-      auto p = n->get_mc_contig(um.dist);
-      contig_start += p.first;
-      contig_length = p.second - contig_start;
-
-      // Looks like kallisto thinks that canonical kmer means forward strand?
-      // bool forward = (um.strand == (kit->first == kit->first.rep()));
-      bool forward = um.strand;
-      int dist =
-          (forward) ? (contig_length - 1 - (um.dist - contig_start)) : um.dist - contig_start;
-
-      // see if we can skip ahead
-      if (dist >= 2) {
-        // where should we jump to?
-        int nextPos = pos + dist;  // default jump
-
-        if (pos + dist >= l - k) {  // should be + 1?
-          // if we can jump beyond the read, check the end
-          nextPos = l - k;  // should be +1?
-        }
-
-        // check next position
-        KmerIterator kit2(kit);
-        kit2 += nextPos - pos;
-        if (kit2 != kit_end) {  //(nextPos < l-k) { //should be +1?
-          const_UnitigMap<Node> um2 = dbg.find(kit2->first);
-          // const_UnitigMap<Node> um2 = dbg.findUnitig(s, nextPos, l);
-
-          bool found2 = false;
-          int found2pos = pos + dist;
-          if (um2.isEmpty) {
-            found2 = true;
-            found2pos = pos;
-          } else if (um.isSameReferenceUnitig(um2) &&
-                     n->ec[um.dist] == um2.getData()->ec[um2.dist]) {
-            // um and um2 are on the same unitig and also share the same EC
-            found2 = true;
-            found2pos = pos + dist;
-          }
-
-          if (found2) {
-            // great, a match (or nothing) see if we can move the k-mer forward
-            if (found2pos >= l - k) {    // should be +1?
-              v.push_back({um, l - k});  // push back a fake position //should be +2?
-              break;                     //
-            } else {
-              v.push_back({um, found2pos});
-              // trying incremental search
-              proc = found2pos;
-              kit = kit2;  // move iterator to this new position
-            }
-          } else {
-            // this is weird, let's try the middle k-mer
-            bool foundMiddle = false;
-            if (dist > 4) {
-              int middlePos = (pos + nextPos) / 2;
-              int middleContig = -1;
-              int found3pos = pos + dist;  // middlePos+dist; //formerly pos+dist which is same as
-                                           // found2pos, but I think should be middlePos+dist
-              KmerIterator kit3(kit);
-              kit3 += middlePos - pos;
-
-              if (kit3 != kit_end) {  //(found3pos < l-k) {
-                const_UnitigMap<Node> um3 = dbg.find(kit3->first);
-                // const_UnitigMap<Node> um3 = dbg.findUnitig(s, middlePos, l);
-                if (!um3.isEmpty) {
-                  if (um.isSameReferenceUnitig(um3) &&
-                      n->ec[um.dist] == um3.getData()->ec[um3.dist]) {
-                    foundMiddle = true;
-                    found3pos = middlePos;
-                  } else if (um2.isSameReferenceUnitig(um3) &&
-                             um2.getData()->ec[um2.dist] == um3.getData()->ec[um3.dist]) {
-                    foundMiddle = true;
-                    found3pos = pos + dist;
-                  }
-                }
-
-                if (foundMiddle) {
-                  if (partial) {
-                    if (rtmp.isEmpty()) {
-                      const auto& rtmp2 = um3.getData()->ec[um3.dist].getIndices();
-                      if (!rtmp2.isEmpty()) {
-                        rtmp = std::move(rtmp2);
-                      }
-                    } else {
-                      const auto& rtmp2 = um3.getData()->ec[um3.dist].getIndices();
-                      if (!rtmp2.isEmpty()) {
-                        rtmp &= rtmp2;
-                      }
-
-                      if (rtmp.isEmpty()) {
-                        v.clear();
-                        unmapped_ratio = (double)empty_count / (double)(l - k);
-                        return unmapped_ratio;
-                      }
-                    }
-                  }
-
-                  v.push_back({um3, found3pos});
-
-                  if (nextPos >= l - k) {  // should be +2?
-                    break;
-                  } else {
-                    // trying incremental search
-                    proc = found2pos;
-                    kit = kit2;
-                  }
-                }
-              }
-            }
-
-            if (!foundMiddle) {
-              ++proc;
-              ++kit;
-              // backup plan, let's play it safe and search incrementally for the rest, until
-              // nextStop
-              for (int j = 0; kit != kit_end; ++kit, ++j) {
-                if (j == skip) {
-                  j = 0;
-                }
-
-                if (j == 0) {
-                  // need to check it
-                  const_UnitigMap<Node> um4 = dbg.find(kit->first);
-                  // const_UnitigMap<Node> um4 = dbg.findUnitig(s, proc, l);;
-                  if (!um4.isEmpty) {
-                    // if k-mer found
-                    if (partial) {
-                      if (rtmp.isEmpty()) {
-                        const auto& rtmp2 = um4.getData()->ec[um4.dist].getIndices();
-                        if (!rtmp2.isEmpty()) {
-                          rtmp = std::move(rtmp2);
-                        }
-                      } else {
-                        const auto& rtmp2 = um4.getData()->ec[um4.dist].getIndices();
-                        if (!rtmp2.isEmpty()) {
-                          rtmp &= rtmp2;
-                        }
-
-                        if (rtmp.isEmpty()) {
-                          v.clear();
-                          unmapped_ratio = (double)empty_count / (double)(l - k);
-                          return unmapped_ratio;
-                        }
-                      }
-                    }
-
-                    v.push_back({um4, proc});  // add equivalence class, and position
-                  }
-                }
-
-                if (kit->second >= nextPos) {
-                  // continue;
-                  // trying out the not breaking case to do a complete incremental search until
-                  // kit_end
-                  break;
-                }
-                ++proc;
-              }
-              // kit += (l-k)-nextPos;
-              // proc = l; //this is checking if jump logic works how I am suspecting it is working
-            }
-          }
-        }
-        //} //NOTE!!! When this if is outside of the check if nextPos is at the end of the kmer,
-        //then we allow for incrementally searching which is the correct behavior?
-        else {
-          // the sequence is messed up at this point, let's just take the match
-          // v.push_back({dbGraph.ecs[val.contig], l-k});
-          break;
-        }
-      }  // adding this corresponding to NOTE!!!
-    }
-    kit++;
-    proc++;
+  // Unitig extension stops at a null terminator. Give it the exact read slice
+  // and normalize case so k-mer lookup and extension use the same bases.
+  std::string sequence = cfc ? nn_to_cfc(s, l) : std::string(s, l);
+  for (char& base : sequence) {
+    base &= 0xDF;
+  }
+  l = sequence.size();
+  if (l < k) {
+    return 1.0;
   }
 
-  // D-list:
-  KmerIterator kit_dlist(s);
-  if (d_list.size() > 0 && (v.size() > 0 || !partial)) {
-    for (int i = 0; kit_dlist != kit_end; ++i, ++kit_dlist) {
-      // need to check it
-      bool is_in_dlist = (d_list.find((kit_dlist->first).rep()) != d_list.end());
-      if (is_in_dlist) {
-        v.push_back({um_dummy, kit_dlist->second});
+  const int num_windows = l - k + 1;
+  int matched = 0;
+  KmerIterator end;
+  for (KmerIterator kit(sequence.c_str(), l); kit != end;) {
+    const int pos = kit->second;
+    const auto run = dbg.findUnitig(kit->first, sequence.c_str(), pos);
+    if (run.isEmpty) {
+      ++kit;
+      continue;
+    }
+
+    // A mapped run can cross several equivalence classes within a unitig.
+    // Store one hit per class segment, with its length as the k-mer count.
+    for (size_t offset = 0; offset < run.len;) {
+      const auto reference_pos = run.strand ? run.dist + offset : run.dist + run.len - 1 - offset;
+      const auto block = run.getData()->get_mc_contig(reference_pos);
+      auto hit = run;
+      hit.len = std::min(run.len - offset, run.strand
+          ? block.second - reference_pos : reference_pos - block.first + 1);
+      hit.dist = run.strand ? reference_pos : reference_pos - hit.len + 1;
+      v.emplace_back(hit, pos + offset);
+      offset += hit.len;
+    }
+    matched += run.len;
+    kit += run.len;
+  }
+
+  if (!d_list.empty()) {
+    for (KmerIterator kit(sequence.c_str(), l); kit != end; ++kit) {
+      if (d_list.count(kit->first.rep()) != 0) {
+        v.emplace_back(um_dummy, kit->second);
         break;
       }
     }
   }
-
-  // std::cerr << "l: " << l << " empty_count: " << empty_count << std::endl;
-  unmapped_ratio = (double)empty_count / (double)(l - k);
-  return unmapped_ratio;
+  // Windows skipped by the iterator because of ambiguous bases are unmapped.
+  return static_cast<double>(num_windows - matched) / num_windows;
 }
 
 std::pair<int, bool> KmerIndex::findPosition(int tr, Kmer km, int p, const char* seq) const {
@@ -2599,63 +2551,49 @@ void KmerIndex::loadTranscriptSequences() const {
     return;
   }
 
-  auto& target_seqs = const_cast<std::vector<std::string>&>(target_seqs_);
-  target_seqs.clear();
-  for (int i = 0; i < target_lens_.size(); i++) {
-    int len = target_lens_[i];
-    target_seqs.emplace_back(len, ' ');
+  target_seqs_.clear();
+  target_seqs_.reserve(target_lens_.size());
+  for (const auto length : target_lens_) {
+    target_seqs_.emplace_back(length, ' ');
   }
 
-  const uint32_t bitmask = 0x7FFFFFFF;
-  // iterate over contigs
-  std::vector<SparseVector<uint32_t>> vals;
-
   for (const const_UnitigMap<Node>& contig : dbg) {
-    auto n = contig.getData();
-    auto id = n->id;
-    std::string seq = contig.referenceUnitigToString();
-
-    n->ec.get_vals(vals);
-    int j = 0;
-    size_t contigpos = 0;
-    while (contigpos < contig.len) {
-      auto mc = n->ec.get_block_at(contigpos);
-      // [mc.first: mc.second] is the current block
-      auto blocklen = mc.second - mc.first + k - 1;
-      auto blockseq = seq.substr(mc.first, blocklen);
-      Kmer km(blockseq.c_str());
-      const auto& val = vals[j];
-
-      const Roaring& trs = val.getIndices();
-      for (const auto& tr : trs) {
-        auto um = dbg.find(km);
-        bool ecfound = true;
-        for (const auto& p : findPositions(tr, km, um, ecfound, 0)) {
+    const auto* node = contig.getData();
+    if (node->ec.size() == 0 || node->id == uint32_t(-1)) continue;
+    const auto seq = contig.referenceUnitigToString();
+    auto um = contig;
+    while (um.dist < contig.len) {
+      const auto block = node->ec.get_block_at(um.dist);
+      if (block.first > um.dist || block.second <= um.dist || block.second > contig.len) break;
+      const auto length = block.second - block.first + k - 1;
+      const auto& colors = node->ec[um.dist];
+      std::string reverse;
+      for (const auto target : colors.getIndices()) {
+        if (target >= target_seqs_.size()) continue;
+        auto& transcript = target_seqs_[target];
+        const auto positions = colors.get(target, false);
+        for (const auto raw_position : positions) {
+          const auto p = mapTranscriptPosition(target, raw_position, um, 0, positions.cardinality() > 1);
+          const int64_t start = static_cast<int64_t>(p.first) - (p.second ? 1 : length);
+          if (start < 0 || static_cast<uint64_t>(start) + length > transcript.size()) continue;
           if (p.second) {
-            assert(target_seqs[tr].size() == target_lens_[tr]);
-            assert(p.first - 1 >= 0);
-            assert(p.first - 1 + blocklen <= target_seqs[tr].size());
-            target_seqs[tr].replace(p.first - 1, blocklen, blockseq);
+            transcript.replace(start, length, seq, block.first, length);
           } else {
-            assert(target_seqs[tr].size() == target_lens_[tr]);
-            std::string rc_blockseq = revcomp(blockseq);
-            assert(p.first - blocklen >= 0);
-            assert(p.first - blocklen + blocklen <= target_seqs[tr].size());
-            target_seqs[tr].replace(p.first - blocklen, blocklen, rc_blockseq);
+            if (reverse.empty()) reverse = revcomp(seq.substr(block.first, length));
+            transcript.replace(start, length, reverse);
           }
         }
       }
-      contigpos = mc.second;
-      ++j;
+      um.dist = block.second;
     }
   }
 
-  bool& t = const_cast<bool&>(target_seqs_loaded);
-  t = true;
-  return;
+  target_seqs_loaded = true;
 }
 
 void KmerIndex::clear() {
+  long_read_seeds_.clear();
+  long_read_colors_.clear();
   dbg.clear();
 
   {
@@ -2666,6 +2604,7 @@ void KmerIndex::clear() {
   target_lens_.resize(0);
   target_names_.resize(0);
   target_seqs_.resize(0);
+  target_seqs_loaded = false;
 }
 
 void KmerIndex::writePseudoBamHeader(std::ostream& o) const {

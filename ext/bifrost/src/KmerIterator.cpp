@@ -7,7 +7,7 @@ KmerIterator& KmerIterator::operator++() {
 
     if (!invalid) {
 
-        while (str[pos_e] != '\0') {
+        while (pos_e < length && str[pos_e] != '\0') {
 
             const char c = str[pos_e] & 0xDF; // mask lowercase bit
 
@@ -46,9 +46,9 @@ KmerIterator& KmerIterator::operator+=(const int len){
 
             const int next_pos_e = pos_e + len - 1;
 
-            while ((pos_e < next_pos_e) && (str[pos_e] != '\0')) ++pos_e;
+            while (pos_e < next_pos_e && pos_e < length && str[pos_e] != '\0') ++pos_e;
 
-            if (str[pos_e] != '\0') {
+            if (pos_e < length && str[pos_e] != '\0') {
 
                 pos_s = pos_e - Kmer::k + 1;
                 pos_e = pos_s;

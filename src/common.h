@@ -126,6 +126,7 @@ struct ProgramOptions {
   bool write_index;
   bool single_end;
   bool long_read;
+  bool long_em;
   bool unmapped;
   bool strand_specific;
   bool peek; // only used for H5Dump
@@ -150,7 +151,12 @@ struct ProgramOptions {
   std::string chromFile;
   std::string bedFile;
   std::string technology;
-  std::string platform; 
+  std::string platform;
+  std::string long_reference;
+  std::string long_model;
+  std::string long_solver;
+  bool long_audit = false;
+  std::string long_effective_length;
   std::string tagsequence;
   std::string tccFile;
   std::string ecFile;
@@ -170,7 +176,7 @@ ProgramOptions() :
   skip(1),
   seed(42),
   error_rate(0.0),
-  threshold(0.8),
+  threshold(-1.0),
   fld(0.0),
   sd(0.0),
   min_range(1),
@@ -189,6 +195,7 @@ ProgramOptions() :
   write_index(false),
   single_end(false),
   long_read(false),
+  long_em(false),
   strand_specific(false),
   peek(false),
   bias(false),

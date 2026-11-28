@@ -21,13 +21,12 @@ struct MinCollector {
       index(ind),
       counts(index.ecmapinv.size(), 0),
       flens(MAX_FRAG_LEN),
-      unmapped_list(3000000),
       flens_lr(index.target_lens_.size()),
       flens_lr_c(index.target_lens_.size()),
       bias3(4096),
       bias5(4096),
       min_range(opt.min_range),
-      k(opt.k),
+      k(index.k),
       mean_fl(0.0),
       has_mean_fl(false),
       mean_fl_trunc(MAX_FRAG_LEN, 0.0),
@@ -54,9 +53,8 @@ struct MinCollector {
   int decreaseCount(const int ec);
 
   Roaring intersectECs(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const;
-  Roaring intersectECs_long(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const;
   Roaring unionECs(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const;
-  Roaring modeECs(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v) const;
+  Roaring collectLongRead(const std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& hits) const;
   int intersectKmersCFC(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v1,
                           std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v3, 
                           std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v4, 
@@ -67,6 +65,11 @@ struct MinCollector {
                     std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v2, bool nonpaired, Roaring& r) const;
   int modeKmers(std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v1,
                     std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& v2, bool nonpaired, Roaring& r) const;
+  bool selectLongReadTargets(const char* read, int length, double unmapped_fraction,
+                             bool adaptive, ProgramOptions::StrandType strand,
+                             std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& hits,
+                             std::vector<std::pair<const_UnitigMap<Node>, int32_t>>& mate_hits,
+                             Roaring& targets) const;
   int findEC(const std::vector<int32_t>& u) const;
 
 
@@ -97,7 +100,7 @@ struct MinCollector {
   std::vector<uint32_t> counts;
   std::vector<uint32_t> flens;
   std::vector<double> unmapped_list;
-  std::vector<uint32_t> flens_lr;
+  std::vector<uint64_t> flens_lr;
   std::vector<uint32_t> flens_lr_c;
   std::vector<int32_t> bias3, bias5;
   int min_range;
