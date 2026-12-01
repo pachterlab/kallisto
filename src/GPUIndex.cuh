@@ -3,6 +3,8 @@
 
 #include "KmerIndex.h"
 #include "GPUIndexFormat.h"
+#include "GPUKmer128.cuh"
+#include <type_traits>
 #include <cuco/static_map.cuh>
 #include <cuco/dynamic_map.cuh>
 #include <thrust/device_vector.h>
@@ -27,9 +29,41 @@ inline uint64_t to_ullong(const Kmer& km) {
 struct GPUECMap;
 struct GPUECMapInv;
 
-// Hash table building
+// Contig blocks: each maximal run of k-mers on a contig sharing one EC.
+// flat_seq holds all contig sequences back to back; block i covers
+// block_num_kmers[i] k-mers starting at flat_seq[block_seq_offsets[i]].
+struct ContigBlocks {
+  int k = 0;
+  std::vector<char> flat_seq;
+  std::vector<uint64_t> block_seq_offsets;
+  std::vector<uint32_t> block_num_kmers;
+  std::vector<int> block_ec_ids;
+  uint64_t total_kmers = 0;
+};
+
+ContigBlocks extract_contig_blocks(const KmerIndex& index);
+ContigBlocks extract_contig_blocks(const GPUIndex& index);
+
+// Hash table building (k-mer -> EC id)
+cuco::static_map<uint64_t, int> build_kmer_map64(const ContigBlocks& cb);   // k <= 31
+GPUKmerMap128 build_kmer_map128(const ContigBlocks& cb);                    // 31 < k <= 63
 cuco::static_map<uint64_t, int> build_kmer_to_ec_map(const KmerIndex& index);
 cuco::static_map<uint64_t, int> build_kmer_to_ec_map_from_contigs(const GPUIndex& index);
+
+// Map type used for each k-mer representation.
+template <typename KmerT> struct KmerMapSelector;
+template <> struct KmerMapSelector<uint64_t> { using type = cuco::static_map<uint64_t, int>; };
+template <> struct KmerMapSelector<Kmer128> { using type = GPUKmerMap128; };
+template <typename KmerT> using KmerMapT = typename KmerMapSelector<KmerT>::type;
+
+template <typename KmerT, typename IndexT>
+KmerMapT<KmerT> build_kmer_map(const IndexT& index) {
+  if constexpr (std::is_same<KmerT, uint64_t>::value) {
+    return build_kmer_map64(extract_contig_blocks(index));
+  } else {
+    return build_kmer_map128(extract_contig_blocks(index));
+  }
+}
 
 // CPU hash function: compute a stable hash from a (sorted) Roaring bitmap
 // of transcript IDs. Iteration over Roaring yields transcript IDs in

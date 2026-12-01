@@ -4,97 +4,208 @@
 // #include "Kmer.hpp"
 #include <thrust/device_vector.h>
 #include <thrust/copy.h>
+#include <thrust/distance.h>
 #include <unordered_set>
 #include <algorithm>
 #include <iostream>
 #include <cuda_runtime.h>
 #include <chrono>
+#include <type_traits>
+#include <thrust/remove.h>
+#include <thrust/transform.h>
+#include <thrust/iterator/zip_iterator.h>
 
-cuco::static_map<uint64_t, int> build_kmer_to_ec_map(const KmerIndex& index) {
-  auto setup_start = std::chrono::high_resolution_clock::now();
-  
-  std::vector<cuco::pair<uint64_t, int>> host_kmers;
+// -----------------------------------------------------------------------------
+// Contig blocks: every maximal run of k-mers on a contig that shares one EC.
+// Both index types are reduced to this representation, and the k-mer -> EC
+// map is then built on the GPU from the block sequences (so index k-mers and
+// read k-mers always go through the same encoding code).
+// -----------------------------------------------------------------------------
 
-  size_t kmer_count = 0;
-  // Count the number of kmers in the index
-  for (const auto &it : index.dbg) {
-    size_t contig_length = it.size - index.k + 1;
-    kmer_count += contig_length;
-  }
+static void add_block(ContigBlocks& cb, uint64_t seq_start, uint32_t num_kmers, int ec_id) {
+  if (num_kmers == 0) return;
+  cb.block_seq_offsets.push_back(seq_start);
+  cb.block_num_kmers.push_back(num_kmers);
+  cb.block_ec_ids.push_back(ec_id);
+  cb.total_kmers += num_kmers;
+}
 
-  host_kmers.reserve(kmer_count);
-
+ContigBlocks extract_contig_blocks(const KmerIndex& index) {
+  ContigBlocks cb;
+  cb.k = index.k;
   std::vector<SparseVector<uint32_t>> vals;
-
   for (const const_UnitigMap<Node>& contig : index.dbg) {
     auto n = contig.getData();
     std::string seq = contig.referenceUnitigToString();
+    uint64_t contig_start = cb.flat_seq.size();
+    cb.flat_seq.insert(cb.flat_seq.end(), seq.begin(), seq.end());
 
     n->ec.get_vals(vals);
     int j = 0;
     size_t contigpos = 0;
     while (contigpos < contig.len) {
       auto mc = n->ec.get_block_at(contigpos);
-      const auto& val = vals[j];
-      const Roaring& trs = val.getIndices();
-      auto blocklen = mc.second - mc.first + index.k - 1;
-      auto blockseq = seq.substr(mc.first, blocklen);
+      const Roaring& trs = vals[j].getIndices();
       auto ec = index.ecmapinv.find(trs);
       if (ec != index.ecmapinv.end()) {
-        KmerIterator kit(blockseq.c_str()), kit_end;
-        for (auto it = kit; it != kit_end; ++it) {
-          host_kmers.push_back({to_ullong(it->first.rep()), ec->second});
-        }
+        add_block(cb, contig_start + mc.first,
+                  static_cast<uint32_t>(mc.second - mc.first), ec->second);
       }
-      
       contigpos = mc.second;
       ++j;
     }
-
-
-    
-
   }
-  // for (const auto& it : index.kmap) {
-  //   int ec = index.dbGraph.ecs[it.second.contig];
-  //   host_kmers.push_back({to_ullong(it.first), ec});
-  //   host_kmers.push_back({to_ullong(it.first.twin()), ec});
-  // }
-  
-  cudaEvent_t setup_start_gpu, setup_stop_gpu;
-  cudaEventCreate(&setup_start_gpu);
-  cudaEventCreate(&setup_stop_gpu);
-  cudaEventRecord(setup_start_gpu);
-  
-  thrust::device_vector<cuco::pair<uint64_t, int>> device_kmers(host_kmers.begin(),
-                                                                host_kmers.end());
-  cudaStreamSynchronize(0);
-  
-  size_t capacity = device_kmers.size() * 2.0;
+  return cb;
+}
+
+ContigBlocks extract_contig_blocks(const GPUIndex& index) {
+  ContigBlocks cb;
+  cb.k = index.k;
+  for (size_t c = 0; c < index.num_contigs; ++c) {
+    const std::string& seq = index.contig_sequences[c];
+    uint64_t contig_start = cb.flat_seq.size();
+    cb.flat_seq.insert(cb.flat_seq.end(), seq.begin(), seq.end());
+    for (const auto& blk : index.contig_ec_blocks[c]) {
+      add_block(cb, contig_start + blk.start, blk.end - blk.start, blk.ec_id);
+    }
+  }
+  return cb;
+}
+
+// Upload the blocks and run the contig k-mer kernel for KmerT.
+// Returns (kmers, ecs) on the device; invalid k-mers carry ec == -1.
+template <typename KmerT>
+static void contig_blocks_to_device_kmers(const ContigBlocks& cb,
+                                          thrust::device_vector<KmerT>& d_out_kmers,
+                                          thrust::device_vector<int>& d_out_ecs) {
+  uint64_t num_blocks = cb.block_seq_offsets.size();
+  d_out_kmers.resize(cb.total_kmers);
+  d_out_ecs.resize(cb.total_kmers);
+  if (num_blocks == 0) return;
+
+  thrust::device_vector<char> d_seq(cb.flat_seq.begin(), cb.flat_seq.end());
+  thrust::device_vector<uint64_t> d_block_seq_offsets(cb.block_seq_offsets.begin(),
+                                                      cb.block_seq_offsets.end());
+  thrust::device_vector<uint32_t> d_block_num_kmers(cb.block_num_kmers.begin(),
+                                                    cb.block_num_kmers.end());
+  thrust::device_vector<int> d_block_ec_ids(cb.block_ec_ids.begin(), cb.block_ec_ids.end());
+
+  std::vector<uint64_t> block_output_offsets(num_blocks + 1);
+  uint64_t off = 0;
+  for (size_t i = 0; i < num_blocks; ++i) {
+    block_output_offsets[i] = off;
+    off += cb.block_num_kmers[i];
+  }
+  block_output_offsets[num_blocks] = off;
+  thrust::device_vector<uint64_t> d_block_output_offsets(block_output_offsets.begin(),
+                                                         block_output_offsets.end());
+
+  unsigned grid = static_cast<unsigned>((num_blocks + 255) / 256);
+  if constexpr (std::is_same<KmerT, uint64_t>::value) {
+    Kmer empty;
+    empty.set_deleted();
+    contig_kmer_kernel<<<grid, 256>>>(
+        thrust::raw_pointer_cast(d_seq.data()),
+        thrust::raw_pointer_cast(d_block_seq_offsets.data()),
+        thrust::raw_pointer_cast(d_block_num_kmers.data()),
+        thrust::raw_pointer_cast(d_block_ec_ids.data()),
+        thrust::raw_pointer_cast(d_block_output_offsets.data()),
+        thrust::raw_pointer_cast(d_out_kmers.data()),
+        thrust::raw_pointer_cast(d_out_ecs.data()),
+        to_ullong(empty), -1, static_cast<uint32_t>(cb.k), num_blocks);
+  } else {
+    contig_kmer_kernel128<<<grid, 256>>>(
+        thrust::raw_pointer_cast(d_seq.data()),
+        thrust::raw_pointer_cast(d_block_seq_offsets.data()),
+        thrust::raw_pointer_cast(d_block_num_kmers.data()),
+        thrust::raw_pointer_cast(d_block_ec_ids.data()),
+        thrust::raw_pointer_cast(d_block_output_offsets.data()),
+        thrust::raw_pointer_cast(d_out_kmers.data()),
+        thrust::raw_pointer_cast(d_out_ecs.data()),
+        static_cast<uint32_t>(cb.k), num_blocks);
+  }
+  cudaError_t err = cudaStreamSynchronize(0);
+  if (err != cudaSuccess) {
+    std::cerr << "Error: contig k-mer extraction failed: " << cudaGetErrorString(err) << std::endl;
+    exit(1);
+  }
+}
+
+cuco::static_map<uint64_t, int> build_kmer_map64(const ContigBlocks& cb) {
+  auto setup_start = std::chrono::high_resolution_clock::now();
 
   Kmer empty;
   empty.set_deleted();
-  uint64_t empty_key_sentinel = to_ullong(empty);
-  int empty_value_sentinel = -1;
+  uint64_t empty_kmer = to_ullong(empty);
 
+  thrust::device_vector<uint64_t> d_out_kmers;
+  thrust::device_vector<int> d_out_ecs;
+  contig_blocks_to_device_kmers<uint64_t>(cb, d_out_kmers, d_out_ecs);
+
+  thrust::device_vector<cuco::pair<uint64_t, int>> device_pairs(cb.total_kmers);
+  auto zip_in = thrust::make_zip_iterator(
+      thrust::make_tuple(d_out_kmers.begin(), d_out_ecs.begin()));
+  thrust::transform(
+      zip_in, zip_in + cb.total_kmers,
+      device_pairs.begin(),
+      [] __device__ (thrust::tuple<uint64_t, int> t) {
+        return cuco::pair<uint64_t, int>{thrust::get<0>(t), thrust::get<1>(t)};
+      });
+
+  auto remove_end = thrust::remove_if(
+      device_pairs.begin(),
+      device_pairs.end(),
+      [=] __device__ (cuco::pair<uint64_t, int> p) {
+        return p.second == -1 || p.first == empty_kmer;
+      });
+  size_t valid_count = thrust::distance(device_pairs.begin(), remove_end);
+  device_pairs.resize(valid_count);
+
+  size_t capacity = std::max<size_t>(device_pairs.size() * 2, 128);
   auto cuco_map = cuco::static_map<uint64_t, int>{
     capacity,
-    cuco::empty_key{empty_key_sentinel},
-    cuco::empty_value{empty_value_sentinel}
+    cuco::empty_key{empty_kmer},
+    cuco::empty_value{-1}
   };
+  cuco_map.insert(device_pairs.begin(), device_pairs.end());
+  cudaStreamSynchronize(0);
 
-  cuco_map.insert(device_kmers.begin(), device_kmers.end());
-  cudaEventRecord(setup_stop_gpu);
-  cudaEventSynchronize(setup_stop_gpu);
-  
   auto setup_end = std::chrono::high_resolution_clock::now();
   auto setup_duration = std::chrono::duration_cast<std::chrono::microseconds>(setup_end - setup_start);
   g_benchmark_stats.setup_kmer_to_ec_map_ms += setup_duration.count() / 1000.0;
-  
-  cudaEventDestroy(setup_start_gpu);
-  cudaEventDestroy(setup_stop_gpu);
-  
+
   return cuco_map;
+}
+
+GPUKmerMap128 build_kmer_map128(const ContigBlocks& cb) {
+  auto setup_start = std::chrono::high_resolution_clock::now();
+
+  thrust::device_vector<Kmer128> d_out_kmers;
+  thrust::device_vector<int> d_out_ecs;
+  contig_blocks_to_device_kmers<Kmer128>(cb, d_out_kmers, d_out_ecs);
+
+  // Drop invalid k-mers (contig sequences should be pure ACGT, but be safe).
+  auto zip_begin = thrust::make_zip_iterator(
+      thrust::make_tuple(d_out_kmers.begin(), d_out_ecs.begin()));
+  auto zip_end = thrust::remove_if(
+      zip_begin, zip_begin + cb.total_kmers,
+      [] __device__ (thrust::tuple<Kmer128, int> t) {
+        return thrust::get<1>(t) == -1 || kmer128_is_empty(thrust::get<0>(t));
+      });
+  size_t valid_count = thrust::distance(zip_begin, zip_end);
+
+  GPUKmerMap128 map;
+  map.build(thrust::raw_pointer_cast(d_out_kmers.data()),
+            thrust::raw_pointer_cast(d_out_ecs.data()), valid_count);
+
+  auto setup_end = std::chrono::high_resolution_clock::now();
+  auto setup_duration = std::chrono::duration_cast<std::chrono::microseconds>(setup_end - setup_start);
+  g_benchmark_stats.setup_kmer_to_ec_map_ms += setup_duration.count() / 1000.0;
+  return map;
+}
+
+cuco::static_map<uint64_t, int> build_kmer_to_ec_map(const KmerIndex& index) {
+  return build_kmer_map64(extract_contig_blocks(index));
 }
 
 uint64_t hash_sorted_vector_well_defined_cpu(const Roaring& r) {
@@ -193,109 +304,7 @@ GPUECMapInv::GPUECMapInv(const KmerIndex& index)
 }
 
 cuco::static_map<uint64_t, int> build_kmer_to_ec_map_from_contigs(const GPUIndex& index) {
-  auto setup_start = std::chrono::high_resolution_clock::now();
-
-  // Build flat sequence and block arrays
-  std::vector<char> flat_seq;
-  std::vector<uint64_t> block_seq_offsets;
-  std::vector<uint32_t> block_num_kmers;
-  std::vector<int> block_ec_ids;
-
-  uint64_t seq_offset = 0;
-  uint64_t output_offset = 0;
-
-  for (size_t c = 0; c < index.num_contigs; ++c) {
-    const std::string& seq = index.contig_sequences[c];
-    const auto& blocks = index.contig_ec_blocks[c];
-    uint64_t contig_start = seq_offset;
-    flat_seq.insert(flat_seq.end(), seq.begin(), seq.end());
-    seq_offset += seq.size();
-
-    for (const auto& blk : blocks) {
-      uint32_t num_kmers = blk.end - blk.start;
-      if (num_kmers == 0) continue;
-      uint64_t block_seq_start = contig_start + blk.start;
-      block_seq_offsets.push_back(block_seq_start);
-      block_num_kmers.push_back(num_kmers);
-      block_ec_ids.push_back(blk.ec_id);
-      output_offset += num_kmers;
-    }
-  }
-
-  uint64_t num_blocks = block_seq_offsets.size();
-  if (num_blocks == 0 || output_offset == 0) {
-    Kmer empty;
-    empty.set_deleted();
-    return cuco::static_map<uint64_t, int>{
-      1, cuco::empty_key{to_ullong(empty)}, cuco::empty_value{-1}};
-  }
-
-  thrust::device_vector<char> d_seq(flat_seq.begin(), flat_seq.end());
-  thrust::device_vector<uint64_t> d_block_seq_offsets(block_seq_offsets.begin(), block_seq_offsets.end());
-  thrust::device_vector<uint32_t> d_block_num_kmers(block_num_kmers.begin(), block_num_kmers.end());
-  thrust::device_vector<int> d_block_ec_ids(block_ec_ids.begin(), block_ec_ids.end());
-
-  std::vector<uint64_t> block_output_offsets(num_blocks + 1);
-  uint64_t off = 0;
-  for (size_t i = 0; i < num_blocks; ++i) {
-    block_output_offsets[i] = off;
-    off += block_num_kmers[i];
-  }
-  block_output_offsets[num_blocks] = off;
-  thrust::device_vector<uint64_t> d_block_output_offsets(block_output_offsets.begin(), block_output_offsets.end());
-
-  thrust::device_vector<uint64_t> d_out_kmers(output_offset);
-  thrust::device_vector<int> d_out_ecs(output_offset);
-
-  Kmer empty;
-  empty.set_deleted();
-  uint64_t empty_kmer = to_ullong(empty);
-
-  contig_kmer_kernel<<<(num_blocks + 255) / 256, 256>>>(
-      thrust::raw_pointer_cast(d_seq.data()),
-      thrust::raw_pointer_cast(d_block_seq_offsets.data()),
-      thrust::raw_pointer_cast(d_block_num_kmers.data()),
-      thrust::raw_pointer_cast(d_block_ec_ids.data()),
-      thrust::raw_pointer_cast(d_block_output_offsets.data()),
-      thrust::raw_pointer_cast(d_out_kmers.data()),
-      thrust::raw_pointer_cast(d_out_ecs.data()),
-      empty_kmer, -1,
-      static_cast<uint32_t>(index.k),
-      num_blocks);
-  cudaStreamSynchronize(0);
-
-  thrust::device_vector<cuco::pair<uint64_t, int>> device_pairs(output_offset);
-  auto zip_in = thrust::make_zip_iterator(
-      thrust::make_tuple(d_out_kmers.begin(), d_out_ecs.begin()));
-  thrust::transform(
-      zip_in, zip_in + output_offset,
-      device_pairs.begin(),
-      [] __device__ (thrust::tuple<uint64_t, int> t) {
-        return cuco::pair<uint64_t, int>{thrust::get<0>(t), thrust::get<1>(t)};
-      });
-
-  auto remove_end = thrust::remove_if(
-      device_pairs.begin(),
-      device_pairs.end(),
-      [=] __device__ (cuco::pair<uint64_t, int> p) {
-        return p.second == -1 || p.first == empty_kmer;
-      });
-  size_t valid_count = thrust::distance(device_pairs.begin(), remove_end);
-  device_pairs.resize(valid_count);
-
-  size_t capacity = device_pairs.size() * 2;
-  auto cuco_map = cuco::static_map<uint64_t, int>{
-    capacity,
-    cuco::empty_key{empty_kmer},
-    cuco::empty_value{-1}
-  };
-  cuco_map.insert(device_pairs.begin(), device_pairs.end());
-
-  auto setup_end = std::chrono::high_resolution_clock::now();
-  auto setup_duration = std::chrono::duration_cast<std::chrono::microseconds>(setup_end - setup_start);
-  g_benchmark_stats.setup_kmer_to_ec_map_ms += setup_duration.count() / 1000.0;
-
-  return cuco_map;
+  return build_kmer_map64(extract_contig_blocks(index));
 }
 
 GPUECMap::GPUECMap(const GPUIndex& index) {

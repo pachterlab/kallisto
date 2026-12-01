@@ -62,7 +62,8 @@ static void write_ec_counts_with_transcripts(
 }
 
 // DeviceKmerLoader::load_from_gpu implementation
-void DeviceKmerLoader::load_from_gpu(GPUReadLoader& gpu) {
+template <typename KmerT>
+void DeviceKmerLoaderT<KmerT>::load_from_gpu(GPUReadLoader& gpu) {
     auto start_time = std::chrono::high_resolution_clock::now();
 
     read_count = gpu.read_count;
@@ -97,6 +98,9 @@ void DeviceKmerLoader::load_from_gpu(GPUReadLoader& gpu) {
     g_benchmark_stats.host_h2d_copy_ms += duration.count() / 1000.0;
 }
 
+template struct DeviceKmerLoaderT<uint64_t>;
+template struct DeviceKmerLoaderT<Kmer128>;
+
 // Forward declaration
 void print_benchmark_summary();
 
@@ -122,10 +126,11 @@ static void fill_run_stats(int64_t num_processed,
 }
 
 // Process a single batch through the GPU pipeline
+template <typename LoaderT, typename MapT>
 static void process_batch(
-    DeviceKmerLoader& d_loader,
+    LoaderT& d_loader,
     thrust::device_vector<int>& d_ecs,
-    cuco::static_map<uint64_t, int>& d_map,
+    MapT& d_map,
     ReadECCollapser& collapser,
     ReadTranscriptIntersector& intersector,
     PairIntersector& pair_intersector,
@@ -194,7 +199,11 @@ static void process_batch(
     }
 }
 
-void gpu_run(ProgramOptions& opt, const KmerIndex& index, GPURunStats* out_stats) {
+static size_t index_num_targets(const KmerIndex& index) { return index.num_trans; }
+static size_t index_num_targets(const GPUIndex& index) { return index.num_transcripts; }
+
+template <typename KmerT, typename IndexT>
+static void gpu_run_impl(ProgramOptions& opt, const IndexT& index, GPURunStats* out_stats) {
   auto wall_start = std::chrono::high_resolution_clock::now();
 
   GPUReadLoader gpu_loader(opt);
@@ -202,7 +211,7 @@ void gpu_run(ProgramOptions& opt, const KmerIndex& index, GPURunStats* out_stats
   // Double-buffered pipeline with persistent loader thread.
   // With --default-stream per-thread, each thread gets its own CUDA stream,
   // so the loader's D2D copies overlap with the main thread's compute.
-  DeviceKmerLoader d_loaders[2];
+  DeviceKmerLoaderT<KmerT> d_loaders[2];
   int curr = 0;
   int64_t total_processed = 0;
 
@@ -250,7 +259,8 @@ void gpu_run(ProgramOptions& opt, const KmerIndex& index, GPURunStats* out_stats
 
   // Build GPU data structures before starting the loader thread (avoids concurrent
   // CUDA use from loader and main during EC map construction).
-  auto d_map = build_kmer_to_ec_map(index);
+  std::cout << "[Building GPU k-mer to EC map (k=" << index.k << ")]" << std::endl;
+  auto d_map = build_kmer_map<KmerT>(index);
 
   std::cout << "[Building GPU EC Map]" << std::endl;
   GPUECMap gpu_ecmap(index);
@@ -310,7 +320,7 @@ void gpu_run(ProgramOptions& opt, const KmerIndex& index, GPURunStats* out_stats
 
   // EM algorithm
   {
-    size_t num_trans = index.num_trans;
+    size_t num_trans = index_num_targets(index);
 
     // Compute effective lengths using same truncated gaussian FLD as CPU
     // (MinCollector::init_mean_fl_trunc + get_frag_len_means + calc_eff_lens)
@@ -377,184 +387,20 @@ void gpu_run(ProgramOptions& opt, const KmerIndex& index, GPURunStats* out_stats
   print_benchmark_summary();
 }
 
+void gpu_run(ProgramOptions& opt, const KmerIndex& index, GPURunStats* out_stats) {
+  if (index.k <= 31) {
+    gpu_run_impl<uint64_t>(opt, index, out_stats);
+  } else {
+    gpu_run_impl<Kmer128>(opt, index, out_stats);
+  }
+}
+
 void gpu_run(ProgramOptions& opt, const GPUIndex& index, GPURunStats* out_stats) {
-  auto wall_start = std::chrono::high_resolution_clock::now();
-
-  GPUReadLoader gpu_loader(opt);
-
-  // Double-buffered pipeline with persistent loader thread
-  DeviceKmerLoader d_loaders[2];
-  int curr = 0;
-
-  // Loader thread communication
-  std::mutex mtx;
-  std::condition_variable cv;
-  enum LoadState { IDLE, REQUESTED, DONE, SHUTDOWN };
-  LoadState load_state = IDLE;
-  int load_buf = 0;
-  bool load_has_data = false;
-
-  std::thread loader_thread([&]() {
-    while (true) {
-      {
-        std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [&]{ return load_state == REQUESTED || load_state == SHUTDOWN; });
-        if (load_state == SHUTDOWN) break;
-      }
-      bool ok = gpu_loader.load();
-      if (ok) {
-        d_loaders[load_buf].load_from_gpu(gpu_loader);
-      }
-      {
-        std::lock_guard<std::mutex> lock(mtx);
-        load_has_data = ok;
-        load_state = DONE;
-      }
-      cv.notify_one();
-    }
-  });
-
-  auto request_load = [&](int buf) {
-    std::lock_guard<std::mutex> lock(mtx);
-    load_buf = buf;
-    load_state = REQUESTED;
-    cv.notify_one();
-  };
-
-  auto wait_load = [&]() -> bool {
-    std::unique_lock<std::mutex> lock(mtx);
-    cv.wait(lock, [&]{ return load_state == DONE; });
-    load_state = IDLE;
-    return load_has_data;
-  };
-
-  // Build GPU structures before loader thread (see gpu_run).
-  std::cout << "[Building GPU k-mer to EC map from contigs]" << std::endl;
-  auto d_map = build_kmer_to_ec_map_from_contigs(index);
-
-  std::cout << "[Building GPU EC Map]" << std::endl;
-  GPUECMap gpu_ecmap(index);
-
-  std::cout << "[Building GPU EC Map Inverse]" << std::endl;
-  GPUECMapInv gpu_ecmapinv(index);
-
-  ECCounter ec_counter(index.ecmapinv.size());
-  NewECHandler new_ec_handler(static_cast<int>(index.ecmapinv.size()));
-
-  thrust::device_vector<int> d_ecs;
-  ReadECCollapser collapser;
-  ReadTranscriptIntersector intersector;
-  PairIntersector pair_intersector;
-  ReadECLookup ec_lookup;
-
-  request_load(curr);
-
-  // Wait for first batch (file reading should have overlapped with GPU setup)
-  bool has_data = wait_load();
-
-  auto pipeline_start = std::chrono::high_resolution_clock::now();
-  int64_t total_processed = 0;
-
-  while (has_data) {
-    int next = 1 - curr;
-
-    // Request next batch loading (overlaps with compute below)
-    request_load(next);
-
-    // Process current batch on this thread's default stream
-    process_batch(d_loaders[curr], d_ecs, d_map, collapser, intersector,
-                  pair_intersector, ec_lookup, ec_counter, new_ec_handler,
-                  gpu_ecmap, gpu_ecmapinv);
-    // Count pairs for paired-end, reads for single-end (n_processed = fragments)
-    if (d_loaders[curr].r1_count > 0 && d_loaders[curr].read_count > d_loaders[curr].r1_count) {
-      total_processed += static_cast<int64_t>(d_loaders[curr].r1_count);
-    } else {
-      total_processed += static_cast<int64_t>(d_loaders[curr].read_count);
-    }
-    g_benchmark_stats.batch_count++;
-
-    // Wait for next batch loading to complete
-    has_data = wait_load();
-    curr = next;
+  if (index.k <= 31) {
+    gpu_run_impl<uint64_t>(opt, index, out_stats);
+  } else {
+    gpu_run_impl<Kmer128>(opt, index, out_stats);
   }
-
-  auto pipeline_end = std::chrono::high_resolution_clock::now();
-
-  // Shutdown loader thread
-  {
-    std::lock_guard<std::mutex> lock(mtx);
-    load_state = SHUTDOWN;
-  }
-  cv.notify_one();
-  loader_thread.join();
-
-  // EM algorithm
-  {
-    size_t num_trans = index.num_transcripts;
-
-    // Compute effective lengths using same truncated gaussian FLD as CPU
-    // (MinCollector::init_mean_fl_trunc + get_frag_len_means + calc_eff_lens)
-    std::vector<double> eff_lens(num_trans);
-    if (opt.fld > 0.0 && opt.sd > 0.0) {
-      auto mean_fl_trunc = trunc_gaussian_fld(0, MAX_FRAG_LEN, opt.fld, opt.sd);
-      auto fl_means = get_frag_len_means(index.target_lens_, mean_fl_trunc);
-      eff_lens = calc_eff_lens(index.target_lens_, fl_means);
-    } else {
-      double mean_fld = opt.fld;
-      for (size_t t = 0; t < num_trans; ++t) {
-        double len = static_cast<double>(index.target_lens_[t]);
-        double eff = len - mean_fld + 1.0;
-        eff_lens[t] = (eff < 1.0) ? len : eff;
-      }
-    }
-
-    auto em_start = std::chrono::high_resolution_clock::now();
-
-    GPUEM em(num_trans, gpu_ecmap.num_ecs, eff_lens);
-    em.build_transpose(gpu_ecmap);
-    int em_rounds = em.run_transpose(gpu_ecmap, ec_counter.ec_counts, opt.iterations, 50);
-
-    auto em_end = std::chrono::high_resolution_clock::now();
-    g_benchmark_stats.gpu_em_ms =
-      std::chrono::duration_cast<std::chrono::microseconds>(em_end - em_start).count() / 1000.0;
-
-    // Copy alpha (estimated counts) to host
-    std::vector<double> alpha(num_trans);
-    thrust::copy(em.d_alpha.begin(), em.d_alpha.end(), alpha.begin());
-
-    // Write output
-    if (!opt.output.empty()) {
-      struct stat st;
-      if (stat(opt.output.c_str(), &st) != 0) {
-        #ifdef _WIN32
-          _mkdir(opt.output.c_str());
-        #else
-          mkdir(opt.output.c_str(), 0777);
-        #endif
-      }
-
-      write_ec_counts_with_transcripts(opt.output + "/counts_gpu.txt",
-                                       ec_counter, gpu_ecmap);
-
-      if (new_ec_handler.total_new_ecs() > 0) {
-        std::cout << "  New ECs from paired-end: " << new_ec_handler.total_new_ecs()
-                  << " (covering " << new_ec_handler.total_new_reads() << " read pairs)" << std::endl;
-      }
-
-      plaintext_writer(opt.output + "/abundance.tsv",
-                       index.target_names_, alpha, eff_lens, index.target_lens_);
-    }
-  }
-
-  fill_run_stats(total_processed, ec_counter, gpu_ecmap, out_stats);
-
-  auto wall_end = std::chrono::high_resolution_clock::now();
-  g_benchmark_stats.wall_clock_total_ms =
-    std::chrono::duration_cast<std::chrono::microseconds>(wall_end - wall_start).count() / 1000.0;
-  g_benchmark_stats.wall_clock_pipeline_ms =
-    std::chrono::duration_cast<std::chrono::microseconds>(pipeline_end - pipeline_start).count() / 1000.0;
-
-  print_benchmark_summary();
 }
 
 // Helper: convert Roaring bitmap to sorted vector of ints

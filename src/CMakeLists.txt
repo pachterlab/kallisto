@@ -48,11 +48,13 @@ target_compile_options(gpukallisto PRIVATE
 )
 
 find_package( Threads REQUIRED )
-ExternalProject_Get_Property(bifrost install_dir)
 
-target_link_libraries(kallisto kallisto_core pthread ${CMAKE_CURRENT_SOURCE_DIR}/../ext/htslib/libhts.a)
+target_link_libraries(kallisto kallisto_core pthread)
 find_package(nvcomp REQUIRED)
-target_link_libraries(gpukallisto kallisto_core pthread ${CMAKE_CURRENT_SOURCE_DIR}/../ext/htslib/libhts.a cuco CUDA::cudart nvcomp::nvcomp rapidgzip_reader)
+target_link_libraries(gpukallisto kallisto_core pthread cuco CUDA::cudart nvcomp::nvcomp rapidgzip_reader)
+if (USE_BAM)
+    target_link_libraries(gpukallisto ${CMAKE_CURRENT_SOURCE_DIR}/../ext/htslib/libhts.a)
+endif(USE_BAM)
 
 if(USE_RAPIDGZIP)
     target_compile_definitions(gpukallisto PRIVATE USE_RAPIDGZIP=1)
@@ -60,13 +62,13 @@ if(USE_RAPIDGZIP)
 endif()
 
 if (USE_BAM)
-target_link_libraries(kallisto kallisto_core pthread ${CMAKE_CURRENT_SOURCE_DIR}/../ext/htslib/libhts.a ${install_dir}/build/src/libbifrost.a  -DMAX_KMER_SIZE=${MAX_KMER_SIZE})
+target_link_libraries(kallisto kallisto_core pthread ${CMAKE_CURRENT_SOURCE_DIR}/../ext/htslib/libhts.a ${BIFROST_BUILD_DIR}/src/libbifrost.a  -DMAX_KMER_SIZE=${MAX_KMER_SIZE})
 else()
-target_link_libraries(kallisto kallisto_core pthread ${install_dir}/build/src/libbifrost.a -DMAX_KMER_SIZE=${MAX_KMER_SIZE})
+target_link_libraries(kallisto kallisto_core pthread ${BIFROST_BUILD_DIR}/src/libbifrost.a -DMAX_KMER_SIZE=${MAX_KMER_SIZE})
 endif(USE_BAM)
 
 # Link gpukallisto against bifrost (provides roaring bitmap, Kmer, UnitigMap, etc.)
-target_link_libraries(gpukallisto ${install_dir}/build/src/libbifrost.a)
+target_link_libraries(gpukallisto ${BIFROST_BUILD_DIR}/src/libbifrost.a)
 
 add_dependencies(kallisto bifrost)
 add_dependencies(gpukallisto bifrost rapidgzip_reader)
@@ -142,7 +144,7 @@ endif(LINK MATCHES static)
 
 install(TARGETS kallisto gpukallisto DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
-if(USE_RAPIDGZIP)
+if(USE_RAPIDGZIP AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/cufq/benchmark_load_parse.cu)
     add_executable(cufq_benchmark cufq/benchmark_load_parse.cu)
     set_target_properties(cufq_benchmark PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON

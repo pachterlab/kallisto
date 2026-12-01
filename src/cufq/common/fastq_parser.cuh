@@ -124,7 +124,8 @@ public:
           d_descriptors_(nullptr),
           d_temp_storage_(nullptr),
           temp_storage_bytes_(0),
-          allocated_size_(0) {
+          allocated_size_(0),
+          owns_data_(false) {
         CUDA_CHECK(cudaStreamCreate(&stream_));
     }
     
@@ -140,6 +141,7 @@ public:
         free_buffers();
         
         CUDA_CHECK(cudaMalloc(&d_data_, size));
+        owns_data_ = true;
         CUDA_CHECK(cudaMalloc(&d_marks_, size * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&d_scan_, size * sizeof(uint32_t)));
         
@@ -187,7 +189,7 @@ public:
     }
     
     void free_buffers() {
-        if (d_data_) cudaFree(d_data_);
+        if (d_data_ && owns_data_) cudaFree(d_data_);
         if (d_marks_) cudaFree(d_marks_);
         if (d_scan_) cudaFree(d_scan_);
         if (d_seq_starts_) cudaFree(d_seq_starts_);
@@ -196,6 +198,7 @@ public:
         if (d_temp_storage_) cudaFree(d_temp_storage_);
         
         d_data_ = nullptr;
+        owns_data_ = false;
         d_marks_ = nullptr;
         d_scan_ = nullptr;
         d_seq_starts_ = nullptr;
@@ -336,8 +339,11 @@ public:
         
         CUDA_CHECK(cudaStreamSynchronize(use_stream));
         
-        // Store reference to external data for later use
+        // Store reference to external data for later use. The parser does not
+        // own it, so free_buffers() must not cudaFree it.
+        if (owns_data_ && d_data_ && d_data_ != external_d_data) cudaFree(d_data_);
         d_data_ = const_cast<char*>(external_d_data);
+        owns_data_ = false;
         
         return num_sequences;
     }
@@ -402,6 +408,7 @@ private:
     void* d_temp_storage_;
     size_t temp_storage_bytes_;
     size_t allocated_size_;
+    bool owns_data_;  // false when d_data_ points at caller-owned memory (parse_device_data)
     cudaStream_t stream_;
 };
 

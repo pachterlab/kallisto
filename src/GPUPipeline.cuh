@@ -28,6 +28,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <type_traits>
 // GPU pipeline uses the same FASTQ reading mechanism as the CPU path
 // via FastqSequenceReader (defined in ProcessReads.h).
 #include <chrono>
@@ -214,17 +215,20 @@ struct HostReadLoader {
   }
 };
 
-struct DeviceKmerLoader {
+// KmerT is uint64_t for k <= 31 and Kmer128 for 31 < k <= 63.
+template <typename KmerT>
+struct DeviceKmerLoaderT {
+  using kmer_type = KmerT;
   thrust::device_vector<char> reads;
   thrust::device_vector<uint64_t> read_id_to_offset;
   thrust::device_vector<uint32_t> read_id_to_length;
   thrust::device_vector<uint64_t> read_id_to_kmer_first;
   thrust::device_vector<uint32_t> read_id_to_kmer_count;
-  thrust::device_vector<uint64_t> kmers;
+  thrust::device_vector<KmerT> kmers;
   uint64_t read_count;
   uint32_t r1_count;  // Number of R1 reads (R2 starts at this index); 0 for single-end
 
-  DeviceKmerLoader() : read_count(0), r1_count(0) {}
+  DeviceKmerLoaderT() : read_count(0), r1_count(0) {}
 
   void clear() {
     read_count = 0;
@@ -268,26 +272,41 @@ struct DeviceKmerLoader {
   void load_from_gpu(GPUReadLoader& gpu);
 
   void run() {
-    Kmer empty;
-    empty.set_empty();
-    uint64_t empty_kmer_value = to_ullong(empty);
-    
     int threads = 1024;
     int blocks = (read_count + threads - 1) / threads;
-    
-    kmer_kernel<<<blocks, threads>>>(
-      reads.data().get(),
-      read_id_to_offset.data().get(),
-      read_id_to_length.data().get(),
-      read_id_to_kmer_count.data().get(),
-      read_id_to_kmer_first.data().get(),
-      kmers.data().get(),
-      empty_kmer_value,
-      read_count,
-      Kmer::k
-    );
+    if (blocks == 0) return;
+
+    if constexpr (std::is_same<KmerT, uint64_t>::value) {
+      Kmer empty;
+      empty.set_empty();
+      uint64_t empty_kmer_value = to_ullong(empty);
+      kmer_kernel<<<blocks, threads>>>(
+        reads.data().get(),
+        read_id_to_offset.data().get(),
+        read_id_to_length.data().get(),
+        read_id_to_kmer_count.data().get(),
+        read_id_to_kmer_first.data().get(),
+        kmers.data().get(),
+        empty_kmer_value,
+        read_count,
+        Kmer::k
+      );
+    } else {
+      kmer_kernel128<<<blocks, threads>>>(
+        reads.data().get(),
+        read_id_to_offset.data().get(),
+        read_id_to_length.data().get(),
+        read_id_to_kmer_count.data().get(),
+        read_id_to_kmer_first.data().get(),
+        kmers.data().get(),
+        read_count,
+        Kmer::k
+      );
+    }
   }
 };
+
+using DeviceKmerLoader = DeviceKmerLoaderT<uint64_t>;
 
 // Pipeline stages
 struct ReadECCollapser {
@@ -298,7 +317,8 @@ struct ReadECCollapser {
   
   ReadECCollapser() : read_count(0) {}
   
-  void collapse(const DeviceKmerLoader& d_loader, 
+  template <typename LoaderT>
+  void collapse(const LoaderT& d_loader,
                 const thrust::device_vector<int>& d_ecs) {
     read_count = d_loader.read_count;
     
@@ -382,6 +402,7 @@ struct ReadTranscriptIntersector {
   thrust::device_vector<uint64_t> read_transcript_sizes;
   thrust::device_vector<uint8_t> read_had_mapped_kmers;
   uint64_t read_count;
+  bool do_union = false;  // --union: union (not intersection) of each read's k-mer ECs, as CPU MinCollector::unionECs
   
   ReadTranscriptIntersector() : read_count(0) {}
 
@@ -410,6 +431,15 @@ struct ReadTranscriptIntersector {
     cudaEventCreate(&intersect_stop);
     cudaEventRecord(intersect_start);
     
+    if (do_union) {
+      compute_union_sizes_kernel<<<blocks, threads_per_block>>>(
+        collapser.read_ecs.data().get(),
+        collapser.read_ec_offsets.data().get(),
+        gpu_ecmap.offsets.data().get(),
+        output_sizes.data().get(),
+        read_count
+      );
+    } else {
     compute_intersection_sizes_kernel<<<blocks, threads_per_block>>>(
       collapser.read_ecs.data().get(),
       collapser.read_ec_offsets.data().get(),
@@ -421,6 +451,7 @@ struct ReadTranscriptIntersector {
       static_cast<uint64_t>(gpu_ecmap.transcripts.size()),
       static_cast<uint64_t>(collapser.read_ecs.size())
     );
+    }
     
     read_transcript_offsets.resize(read_count + 1);
     auto host_scan_start = std::chrono::high_resolution_clock::now();
@@ -447,6 +478,18 @@ struct ReadTranscriptIntersector {
     }
     
     // Optimization 6: Reuse the same launch configuration for consistency
+    if (do_union) {
+      union_transcripts_kernel<<<blocks, threads_per_block>>>(
+        collapser.read_ecs.data().get(),
+        collapser.read_ec_offsets.data().get(),
+        gpu_ecmap.transcripts.data().get(),
+        gpu_ecmap.offsets.data().get(),
+        read_transcript_offsets.data().get(),
+        read_transcripts.data().get(),
+        output_sizes.data().get(),
+        read_count
+      );
+    } else {
     intersect_transcripts_kernel<<<blocks, threads_per_block>>>(
       collapser.read_ecs.data().get(),
       collapser.read_ec_offsets.data().get(),
@@ -462,6 +505,7 @@ struct ReadTranscriptIntersector {
       static_cast<uint64_t>(collapser.read_ecs.size()),
       static_cast<uint64_t>(read_transcripts.size())
     );
+    }
     
     cudaEventRecord(intersect_stop);
     cudaEventSynchronize(intersect_stop);
