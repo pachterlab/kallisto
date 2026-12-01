@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
+#include "GPUKmer128.cuh"
 
 
 // Combined encode + validity check: returns 0-3 for valid bases, 4 for invalid
@@ -85,6 +86,24 @@ __global__ void intersect_transcripts_kernel(
     uint64_t read_ecs_size,
     uint64_t max_output_transcripts);
 
+// --union: per-read union of the transcript sets of the read's ECs (pass 1: size bound; pass 2: write sorted unique list)
+__global__ void compute_union_sizes_kernel(
+    const int* __restrict__ read_ecs,
+    const uint64_t* __restrict__ read_ec_offsets,
+    const uint64_t* __restrict__ ecmap_offsets,
+    uint64_t* __restrict__ output_sizes,
+    uint64_t num_reads);
+
+__global__ void union_transcripts_kernel(
+    const int* __restrict__ read_ecs,
+    const uint64_t* __restrict__ read_ec_offsets,
+    const int* __restrict__ ecmap_transcripts,
+    const uint64_t* __restrict__ ecmap_offsets,
+    const uint64_t* __restrict__ output_offsets,
+    int* __restrict__ output_transcripts,
+    uint64_t* __restrict__ output_sizes,
+    uint64_t num_reads);
+
 // Paired-end intersection kernels
 // Pass 1: compute the size of the intersection for each R1/R2 pair
 __global__ void compute_pair_intersection_sizes_kernel(
@@ -121,6 +140,28 @@ __global__ void contig_kmer_kernel(
     int* __restrict__ out_ecs,
     uint64_t empty_kmer_value,
     int empty_ec_value,
+    uint32_t k,
+    uint64_t num_blocks);
+
+// 128-bit variants (31 < k <= 63); see GPUKmer128.cuh for the encoding.
+__global__ void kmer_kernel128(
+    const char* __restrict__ reads,
+    const uint64_t* __restrict__ offsets,
+    const uint32_t* __restrict__ lengths,
+    const uint32_t* __restrict__ kmers_counts,
+    const uint64_t* __restrict__ kmers_offsets,
+    Kmer128* __restrict__ out_kmers,
+    uint32_t num_reads,
+    uint32_t k);
+
+__global__ void contig_kmer_kernel128(
+    const char* __restrict__ seq,
+    const uint64_t* __restrict__ block_seq_offsets,
+    const uint32_t* __restrict__ block_num_kmers,
+    const int* __restrict__ block_ec_ids,
+    const uint64_t* __restrict__ block_output_offsets,
+    Kmer128* __restrict__ out_kmers,
+    int* __restrict__ out_ecs,
     uint32_t k,
     uint64_t num_blocks);
 

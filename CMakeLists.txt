@@ -110,12 +110,16 @@ ExternalProject_Add(htslib
 )
 endif(USE_BAM)
 
+# bifrost is built inside this build directory (not in ext/bifrost) so that
+# several build directories, e.g. one with -DMAX_KMER_SIZE=64, can coexist
+# without sharing a bifrost library compiled for a different k-mer size.
+set(BIFROST_BUILD_DIR ${CMAKE_BINARY_DIR}/bifrost-build)
 ExternalProject_Add(bifrost
-    PREFIX ${PROJECT_SOURCE_DIR}/ext/bifrost
+    PREFIX ${CMAKE_BINARY_DIR}/bifrost-prefix
     SOURCE_DIR ${PROJECT_SOURCE_DIR}/ext/bifrost
-    BUILD_IN_SOURCE 1
-    CONFIGURE_COMMAND mkdir -p build && cd build && cmake .. -DMAX_KMER_SIZE=${MAX_KMER_SIZE} -DCMAKE_INSTALL_PREFIX=${PREFIX} -DCMAKE_CXX_FLAGS=${PROJECT_BIFROST_CMAKE_CXX_FLAGS} ${DO_ENABLE_AVX2} ${DO_ENABLE_COMPILATION_ARCH}
-    BUILD_COMMAND cd build && make
+    BINARY_DIR ${BIFROST_BUILD_DIR}
+    CONFIGURE_COMMAND ${CMAKE_COMMAND} ${PROJECT_SOURCE_DIR}/ext/bifrost -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DMAX_KMER_SIZE=${MAX_KMER_SIZE} -DCMAKE_INSTALL_PREFIX=${PREFIX} -DCMAKE_CXX_FLAGS=${PROJECT_BIFROST_CMAKE_CXX_FLAGS} ${DO_ENABLE_AVX2} ${DO_ENABLE_COMPILATION_ARCH}
+    BUILD_COMMAND make
     INSTALL_COMMAND ""
 )
 
@@ -135,10 +139,8 @@ if (USE_BAM)
     include_directories(${htslib_PREFIX}/src/htslib)
 endif(USE_BAM)
 
-include_directories(${EXT_PROJECTS_DIR}/bifrost/build/src)
-
-ExternalProject_Get_Property(bifrost install_dir)
-include_directories(${install_dir}/src)
+include_directories(${BIFROST_BUILD_DIR}/src)
+include_directories(${EXT_PROJECTS_DIR}/bifrost/src)
 
 option(USE_RAPIDGZIP "Use rapidgzip for multithreaded gzip decompression" ON)
 

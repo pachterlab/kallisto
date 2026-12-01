@@ -19,11 +19,18 @@
 #include <cstdlib>
 #include <cstdio>
 #include <ctime>
+#include <climits>
+#include <cstring>
+#include <fstream>
+#include <unistd.h>
 
 // KSEQ_INIT(gzFile, gzread)
 
-// Ensure MAX_KMER_SIZE is 32 so each Kmer fits in a single uint64_t
-static_assert(MAX_KMER_SIZE == 32, "MAX_KMER_SIZE must be 32 for GPU code");
+// The GPU pipeline packs k-mers into 64 bits (k <= 31) or 128 bits (k <= 63).
+// Like CPU kallisto, a build only reads indices made with the same
+// MAX_KMER_SIZE, so build with -DMAX_KMER_SIZE=64 to use k > 31.
+static_assert(MAX_KMER_SIZE == 32 || MAX_KMER_SIZE == 64,
+              "MAX_KMER_SIZE must be 32 or 64 for GPU code");
 
 using namespace std;
 
@@ -52,6 +59,175 @@ std::string get_local_time() {
   return ret.substr(0, ret.size() - 1);
 }
 
+// -----------------------------------------------------------------------------
+// CPU fallback
+//
+// gpukallisto implements `bus` and `quant` for the configurations the GPU
+// pipeline supports. Every other subcommand (index, inspect, quant-tcc, ...)
+// and every unsupported bus/quant configuration is handed to the CPU kallisto
+// binary with the original arguments, so gpukallisto can be used anywhere a
+// kallisto binary is expected (e.g. `kb count --kallisto gpukallisto`).
+//
+// The CPU binary is located via, in order:
+//   1. $GPUKALLISTO_CPU_KALLISTO
+//   2. `kallisto` in the same directory as the gpukallisto executable
+//   3. `kallisto` on $PATH (skipping gpukallisto itself)
+// -----------------------------------------------------------------------------
+
+static std::string real_path(const std::string& p) {
+  char buf[PATH_MAX];
+  if (realpath(p.c_str(), buf) == nullptr) return "";
+  return std::string(buf);
+}
+
+static bool is_executable_file(const std::string& p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0;
+}
+
+static std::string find_cpu_kallisto() {
+  std::string self = real_path("/proc/self/exe");
+  auto usable = [&](const std::string& cand) {
+    return is_executable_file(cand) && real_path(cand) != self;
+  };
+
+  const char* env = getenv("GPUKALLISTO_CPU_KALLISTO");
+  if (env != nullptr && *env != '\0') {
+    if (usable(env)) return env;
+    std::cerr << "Error: GPUKALLISTO_CPU_KALLISTO=" << env
+              << " is not an executable kallisto binary" << std::endl;
+    exit(1);
+  }
+
+  if (!self.empty()) {
+    std::string sibling = self.substr(0, self.find_last_of('/') + 1) + "kallisto";
+    if (usable(sibling)) return sibling;
+  }
+
+  const char* path = getenv("PATH");
+  if (path != nullptr) {
+    std::stringstream ss(path);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+      if (dir.empty()) continue;
+      std::string cand = dir + "/kallisto";
+      if (usable(cand)) return cand;
+    }
+  }
+  return "";
+}
+
+[[noreturn]] static void exec_cpu_kallisto(int argc, char** argv, const std::string& reason) {
+  std::string cpu = find_cpu_kallisto();
+  if (cpu.empty()) {
+    std::cerr << "Error: " << reason << ", which needs the CPU kallisto binary, but none was "
+              << "found. Put `kallisto` next to gpukallisto or on PATH, or set "
+              << "GPUKALLISTO_CPU_KALLISTO." << std::endl;
+    exit(1);
+  }
+  std::cerr << "[gpukallisto] " << reason << "; running CPU kallisto (" << cpu << ")"
+            << std::endl;
+  std::cout.flush();
+  std::cerr.flush();
+  std::vector<char*> args;
+  args.push_back(const_cast<char*>(cpu.c_str()));
+  for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
+  args.push_back(nullptr);
+  execv(cpu.c_str(), args.data());
+  std::cerr << "Error: could not execute " << cpu << ": " << strerror(errno) << std::endl;
+  exit(1);
+}
+
+// True for "-x BULK" (also SMARTSEQ2 as run by kb-python, which passes -x BULK)
+// and for "-B batch.txt" without -x, both of which CPU kallisto runs in batch mode.
+static bool is_bulk_technology(const ProgramOptions& opt) {
+  return opt.technology == "BULK" || (opt.technology.empty() && opt.batch_mode);
+}
+
+// Returns an empty string if `gpukallisto bus` can run this configuration on
+// the GPU, otherwise a short description of what is not supported.
+static std::string gpu_bus_unsupported_reason(const ProgramOptions& opt) {
+  if (opt.bam) return "--bam is not supported on the GPU";
+  if (opt.genomebam || opt.pseudobam) return "--genomebam is not supported on the GPU";
+  if (opt.long_read) return "--long is not supported on the GPU";
+  if (opt.aa) return "--aa is not supported on the GPU";
+  if (opt.input_interleaved_nfiles != 0) return "--inleaved is not supported on the GPU";
+  if (opt.record_batch_bus_barcode) return "--batch-barcodes is not supported on the GPU";
+  if (!opt.tagsequence.empty()) return "-T/--tag is not supported on the GPU";
+  if (opt.max_num_reads != 0) return "-N/--numReads is not supported on the GPU";
+  // --union is implemented on the GPU (union_transcripts_kernel); it requires every k-mer, which the GPU always uses.
+  if (opt.dfk_onlist) return "--dfk-onlist is not supported on the GPU";
+  // --no-jump is accepted: the GPU always intersects the ECs of every k-mer.
+
+  if (opt.technology.empty() && !opt.batch_mode) {
+    return "";  // CheckOptionsBusGPU reports the missing -x
+  }
+
+  if (is_bulk_technology(opt)) {
+    if (opt.strand_specific && opt.strand != ProgramOptions::StrandType::None) {
+      return "strand-specific bulk (--fr-stranded/--rf-stranded) is not supported on the GPU";
+    }
+    return "";
+  }
+
+  if (opt.batch_mode) {
+    return "-B/--batch with -x " + opt.technology + " is not supported on the GPU";
+  }
+
+  // Single-cell: check the technology layout on a scratch copy.
+  ProgramOptions tmp = opt;
+  tmp.busOptions = BUSOptions{};
+  tmp.busOptions.nfiles = 1;
+  std::vector<std::string> errs;
+  ProgramOptions::StrandType preset_strand = ProgramOptions::StrandType::None;
+  if (!bus_parser::ApplyBusPresetTechnology(tmp, preset_strand, errs)) {
+    return "";  // invalid -x; CheckOptionsBusGPU reports the parse errors
+  }
+  const auto& b = tmp.busOptions;
+  bool shape_ok = b.nfiles == 2 && !b.paired &&
+                  b.bc.size() == 1 && b.bc[0].fileno == 0 && b.bc[0].start >= 0 &&
+                  b.bc[0].stop > b.bc[0].start &&
+                  b.umi.size() == 1 && b.umi[0].fileno == 0 && b.umi[0].start >= 0 &&
+                  b.umi[0].stop > b.umi[0].start &&
+                  b.seq.size() == 1 && b.seq[0].fileno == 1;
+  if (!shape_ok) {
+    return "technology " + opt.technology +
+           " is not supported on the GPU (needs 2 files: one barcode and one UMI piece in "
+           "file 0, cDNA in file 1)";
+  }
+  // Same rule as CPU kallisto: an explicit strand flag wins, otherwise the
+  // technology's default strand applies.
+  ProgramOptions::StrandType effective = opt.strand_specific ? opt.strand : preset_strand;
+  if (effective != ProgramOptions::StrandType::None) {
+    return "strand-specific pseudoalignment (technology " + opt.technology +
+           " defaults to it; pass --unstranded to use the GPU) is not supported on the GPU";
+  }
+  return "";
+}
+
+static std::string gpu_quant_unsupported_reason(const ProgramOptions& opt) {
+  if (opt.bootstrap > 0) return "bootstrapping (-b) is not supported on the GPU";
+  if (opt.pseudobam || opt.genomebam) return "--pseudobam/--genomebam is not supported on the GPU";
+  if (opt.bias) return "--bias is not supported on the GPU";
+  if (opt.fusion) return "--fusion is not supported on the GPU";
+  if (opt.do_union) return "--union is not supported by gpukallisto quant (only bus)";
+  if (opt.strand_specific && opt.strand != ProgramOptions::StrandType::None) {
+    return "strand-specific quantification is not supported on the GPU";
+  }
+  return "";
+}
+
+// Error out with a clear message if the index needs a different build.
+static void check_index_k_supported(int k) {
+  if (k >= MAX_KMER_SIZE) {
+    std::cerr << "Error: the index uses k=" << k << " but this gpukallisto was built with "
+              << "MAX_KMER_SIZE=" << MAX_KMER_SIZE << " (k <= " << (MAX_KMER_SIZE - 1)
+              << "). Use a build configured with -DMAX_KMER_SIZE=64 for k up to 63."
+              << std::endl;
+    exit(1);
+  }
+}
+
 void usageEMGPU(bool valid_input = true) {
   if (valid_input) {
 
@@ -59,12 +235,17 @@ void usageEMGPU(bool valid_input = true) {
        << "Computes equivalence classes for reads and quantifies abundances" << endl << endl;
   }
   //      "----|----|----|----|----|----|----|----|----|----|----|----|----|----|----|----|"
-  cout << "Usage: gpukallisto quant [arguments] FASTQ-files" << endl << endl
-       << "Required arguments:" << endl
+  cout << "Usage: gpukallisto quant [arguments] FASTQ-files" << endl
+       << "       gpukallisto bus [arguments] FASTQ-files" << endl
+       << "       gpukallisto convert-index -i <kallisto-index> -o <gpu-index>" << endl << endl
+       << "Any other kallisto command (index, inspect, quant-tcc, ...) and any bus/quant" << endl
+       << "option the GPU does not support is run by the CPU kallisto binary (next to" << endl
+       << "gpukallisto, on PATH, or $GPUKALLISTO_CPU_KALLISTO)." << endl << endl
+       << "quant required arguments:" << endl
        << "-i, --index=STRING            Filename for the kallisto index to be used for" << endl
        << "                              quantification" << endl
        << "-o, --output-dir=STRING       Directory to write output to" << endl << endl
-       << "Optional arguments:" << endl
+       << "quant optional arguments:" << endl
        << "-t, --threads=INT             Number of threads to use (default: 1)" << endl
        << "    --verbose                 Print out progress information every 1M proccessed reads" << endl
        << "    --build-gpu-index         When using kallisto index, also build .gpuidx for faster future runs" << endl;
@@ -80,24 +261,29 @@ void usageConvertIndex() {
 
 void usageBusGPU() {
   cout << "gpukallisto " << KALLISTO_VERSION << endl
-       << "Generates BUS files for single-cell sequencing using GPU acceleration" << endl << endl
+       << "Generates BUS files for single-cell and bulk sequencing using GPU acceleration" << endl << endl
        << "Usage: gpukallisto bus [arguments] FASTQ-files" << endl << endl
        << "Required arguments:" << endl
        << "-i, --index=STRING            Filename for the kallisto index (.idx or .gpuidx)" << endl
        << "-o, --output-dir=STRING       Directory to write output to" << endl
-       << "-x, --technology=STRING       Single-cell technology used (e.g. 10xv3, dropseq) or"
-       << " bc:umi:cdna" << endl << endl
+       << "-x, --technology=STRING       Single-cell technology used (e.g. 10xv3, dropseq),"
+       << " bc:umi:cdna, or bulk" << endl << endl
        << "Optional arguments:" << endl
        << "-l, --list                    List the supported technologies and exit" << endl
+       << "-B, --batch=FILE              Bulk only: batch file (id fastq1 [fastq2] per line)" << endl
        << "-t, --threads=INT             Number of threads to use (default: 1)" << endl
-       << "    --unstranded              Disable strand-specific filtering (currently required for"
-       << " v1)" << endl
+       << "-n, --num                     Output number of read in flag column" << endl
+       << "    --paired                  Bulk only: treat files as read pairs" << endl
+       << "    --unstranded              Disable strand-specific filtering (the GPU only does"
+       << " unstranded pseudoalignment)" << endl
        << "    --verbose                 Print verbose progress" << endl << endl
-       << "Notes (v1 scope):" << endl
-       << "  - Only 2-file presets/custom -x with one BC piece on file 0, one UMI piece on file 0,"
-       << " and one cDNA piece on file 1 are supported." << endl
-       << "  - --unstranded is required (presets that default to fr/rf-stranded must be passed"
-       << " --unstranded)." << endl;
+       << "Runs on the GPU:" << endl
+       << "  - single-cell technologies with 2 files per lane (one barcode and one UMI piece in"
+       << " file 0, cDNA in file 1), unstranded; any number of lanes" << endl
+       << "  - bulk (-x bulk, also used by kb for SmartSeq2), single- or paired-end, any number"
+       << " of samples, files on the command line or in a -B batch file" << endl
+       << "Anything else (stranded runs, --genomebam, --long, SmartSeq3, ...) is run"
+       << " by CPU kallisto." << endl;
 }
 
 static bool file_exists(const std::string& fn) {
@@ -105,6 +291,81 @@ static bool file_exists(const std::string& fn) {
   return stat(fn.c_str(), &st) == 0;
 }
 
+// Bulk input, mirroring CPU kallisto's batch mode (main.cpp, CheckOptionsBus):
+// positional files are one sample each (or one pair each with --paired) and
+// get ids batch0, batch1, ...; a -B batch file lists "id fastq1 [fastq2]".
+static bool setup_bulk_samples(ProgramOptions& opt) {
+  bool ret = true;
+  opt.batch_ids.clear();
+  opt.batch_files.clear();
+  if (opt.batch_mode && !opt.batch_file_name.empty()) {
+    if (!opt.files.empty()) {
+      cerr << "Error: cannot specify batch mode and supply read files" << endl;
+      return false;
+    }
+    if (!file_exists(opt.batch_file_name)) {
+      cerr << "Error: file not found " << opt.batch_file_name << endl;
+      return false;
+    }
+    std::ifstream bfile(opt.batch_file_name);
+    std::string line;
+    bool first_line = true;
+    while (std::getline(bfile, line)) {
+      if (line.empty()) continue;
+      std::stringstream ss(line);
+      std::string id, f1, f2;
+      ss >> id;
+      if (id.empty() || id[0] == '#') continue;
+      ss >> f1 >> f2;
+      if (first_line) {
+        opt.single_end = f2.empty();
+        first_line = false;
+      }
+      if (f1.empty() || (opt.single_end && !f2.empty()) || (!opt.single_end && f2.empty())) {
+        cerr << "Error: batch file malformatted" << endl;
+        return false;
+      }
+      opt.batch_ids.push_back(id);
+      if (opt.single_end) {
+        opt.batch_files.push_back({f1});
+      } else {
+        opt.batch_files.push_back({f1, f2});
+      }
+    }
+  } else {
+    if (!opt.single_end && opt.files.size() % 2 != 0) {
+      cerr << "Error: paired-end mode requires an even number of input files" << endl;
+      return false;
+    }
+    size_t step = opt.single_end ? 1 : 2;
+    for (size_t i = 0, sample = 0; i + step <= opt.files.size(); i += step, ++sample) {
+      opt.batch_ids.push_back("batch" + std::to_string(sample));
+      if (opt.single_end) {
+        opt.batch_files.push_back({opt.files[i]});
+      } else {
+        opt.batch_files.push_back({opt.files[i], opt.files[i + 1]});
+      }
+    }
+  }
+  if (opt.batch_files.empty()) {
+    cerr << "Error: missing read files" << endl;
+    return false;
+  }
+  for (const auto& group : opt.batch_files) {
+    for (const auto& fn : group) {
+      if (!file_exists(fn)) {
+        cerr << "Error: file not found " << fn << endl;
+        ret = false;
+      }
+    }
+  }
+  opt.batch_mode = true;  // gpu_bus_run treats batch_mode as "bulk"
+  opt.technology.clear();
+  return ret;
+}
+
+// Validates a configuration that gpu_bus_unsupported_reason() accepted and
+// fills in the BUS options (single-cell) or the sample list (bulk).
 bool CheckOptionsBusGPU(ProgramOptions& opt) {
   bool ret = true;
 
@@ -139,72 +400,34 @@ bool CheckOptionsBusGPU(ProgramOptions& opt) {
     }
   }
 
-  if (opt.technology.empty()) {
+  if (opt.technology.empty() && !opt.batch_mode) {
     cerr << "Error: -x/--technology is required" << endl;
-    ret = false;
+    return false;
+  }
+
+  if (opt.threads <= 0) opt.threads = 1;
+  opt.strand_specific = false;
+  opt.strand = ProgramOptions::StrandType::None;
+
+  if (is_bulk_technology(opt)) {
+    if (!setup_bulk_samples(opt)) ret = false;
+    if (ret && !opt.single_end && is_gpu_index(opt.index)) {
+      cerr << "Error: paired-end bulk needs a kallisto index (.idx), not a .gpuidx: the "
+           << "fragment length distribution (flens.txt) is estimated from the full index"
+           << endl;
+      ret = false;
+    }
+    opt.bus_mode = true;
     return ret;
   }
 
-  // Reject unsupported v1 features early.
-  if (opt.batch_mode) {
-    cerr << "Error: -B/--batch is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.bam) {
-    cerr << "Error: --bam is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.long_read) {
-    cerr << "Error: --long is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.aa) {
-    cerr << "Error: --aa is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.genomebam || opt.pseudobam) {
-    cerr << "Error: --genomebam/--bam is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.input_interleaved_nfiles != 0) {
-    cerr << "Error: --inleaved is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.record_batch_bus_barcode) {
-    cerr << "Error: --batch-barcodes is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (!opt.tagsequence.empty()) {
-    cerr << "Error: -T/--tag is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.num) {
-    cerr << "Error: --num is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.max_num_reads != 0) {
-    cerr << "Error: -N/--numReads is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.do_union) {
-    cerr << "Error: --union is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  if (opt.no_jump) {
-    cerr << "Error: --no-jump is not supported in gpukallisto bus (v1)" << endl;
-    ret = false;
-  }
-  // Single end bus runs use file 0 for BC/UMI, file 1 for cDNA, so we treat
-  // it as paired-end (two-file) input internally.
+  // Single-cell: one or more lanes of exactly two files each.
+  // Single-end bus runs use file 0 for BC/UMI and file 1 for cDNA, so the
+  // read loader treats them as two-file (paired) input internally.
   opt.single_end = false;
-
-  // Files: must be exactly 2 input fastq files (one batch).
-  if (opt.files.empty()) {
-    cerr << "Error: missing read files (expected exactly 2)" << endl;
-    ret = false;
-  } else if (opt.files.size() != 2) {
-    cerr << "Error: gpukallisto bus (v1) requires exactly 2 input files (got "
-         << opt.files.size() << ")" << endl;
+  if (opt.files.empty() || opt.files.size() % 2 != 0) {
+    cerr << "Error: technology " << opt.technology << " needs 2 files per lane (got "
+         << opt.files.size() << " files)" << endl;
     ret = false;
   } else {
     for (const auto& fn : opt.files) {
@@ -216,7 +439,6 @@ bool CheckOptionsBusGPU(ProgramOptions& opt) {
   }
   if (!ret) return ret;
 
-  // Apply preset technology / parse custom -x.
   auto& busopt = opt.busOptions;
   busopt = BUSOptions{};
   busopt.nfiles = 1;
@@ -230,57 +452,14 @@ bool CheckOptionsBusGPU(ProgramOptions& opt) {
 
   std::vector<std::string> errs;
   ProgramOptions::StrandType preset_strand = ProgramOptions::StrandType::None;
-  bool ok = bus_parser::ApplyBusPresetTechnology(opt, preset_strand, errs);
-  if (!ok) {
+  if (!bus_parser::ApplyBusPresetTechnology(opt, preset_strand, errs)) {
     for (const auto& e : errs) cerr << e << endl;
     return false;
   }
-
-  // v1 strand: --unstranded must be set (or be the technology's default).
-  bool unstranded = (opt.strand == ProgramOptions::StrandType::None);
-  if (!unstranded) {
-    cerr << "Error: gpukallisto bus (v1) only supports --unstranded; pass"
-         << " --unstranded to override the technology default" << endl;
-    ret = false;
-  }
-  if (preset_strand != ProgramOptions::StrandType::None && !unstranded) {
-    cerr << "Error: technology " << opt.technology
-         << " defaults to a stranded mode; --unstranded is required for v1" << endl;
-    ret = false;
-  }
-  // Force unstranded behavior for downstream bookkeeping.
+  // gpu_bus_unsupported_reason() already routed stranded runs to the CPU.
   opt.strand_specific = false;
   opt.strand = ProgramOptions::StrandType::None;
-
-  // v1 shape: 2 files, 1 BC piece on file 0, 1 UMI piece on file 0, 1 cDNA piece on file 1.
-  if (busopt.nfiles != 2) {
-    cerr << "Error: gpukallisto bus (v1) requires a 2-file technology (got nfiles="
-         << busopt.nfiles << ")" << endl;
-    ret = false;
-  }
-  if (busopt.bc.size() != 1 || busopt.bc[0].fileno != 0 || busopt.bc[0].start < 0 ||
-      busopt.bc[0].stop <= busopt.bc[0].start) {
-    cerr << "Error: gpukallisto bus (v1) requires exactly one BC piece on file 0" << endl;
-    ret = false;
-  }
-  if (busopt.umi.size() != 1 || busopt.umi[0].fileno != 0 || busopt.umi[0].start < 0 ||
-      busopt.umi[0].stop <= busopt.umi[0].start) {
-    cerr << "Error: gpukallisto bus (v1) requires exactly one UMI piece on file 0" << endl;
-    ret = false;
-  }
-  if (busopt.seq.size() != 1 || busopt.seq[0].fileno != 1) {
-    cerr << "Error: gpukallisto bus (v1) requires exactly one cDNA piece on file 1" << endl;
-    ret = false;
-  }
-  if (busopt.paired) {
-    cerr << "Error: gpukallisto bus (v1) does not support paired cDNA reads" << endl;
-    ret = false;
-  }
-
-  if (opt.threads <= 0) opt.threads = 1;
-
   opt.bus_mode = true;
-
   return ret;
 }
 
@@ -474,6 +653,15 @@ int main(int argc, char** argv) {
         return 0;
       }
       bus_parser::ParseOptionsBus(argc - 1, argv + 1, opt);
+      std::string reason = gpu_bus_unsupported_reason(opt);
+      if (!reason.empty()) {
+        if (!opt.index.empty() && is_gpu_index(opt.index)) {
+          cerr << "Error: " << reason << ", and CPU kallisto cannot read a .gpuidx index; "
+               << "pass the original kallisto index instead" << endl;
+          return 1;
+        }
+        exec_cpu_kallisto(argc, argv, reason);
+      }
       if (!CheckOptionsBusGPU(opt)) {
         cerr << endl;
         usageBusGPU();
@@ -487,6 +675,7 @@ int main(int argc, char** argv) {
           cerr << "Error: failed to load GPU index " << opt.index << endl;
           return 1;
         }
+        check_index_k_supported(gpu_idx.k);
         Kmer::set_k(gpu_idx.k);
         auto setup_end = std::chrono::high_resolution_clock::now();
         g_benchmark_stats.setup_index_load_ms +=
@@ -496,6 +685,7 @@ int main(int argc, char** argv) {
         auto setup_start = std::chrono::high_resolution_clock::now();
         KmerIndex index(opt);
         index.load(opt, true, true, /*gpuMode=*/true);
+        check_index_k_supported(index.k);
         auto setup_end = std::chrono::high_resolution_clock::now();
         g_benchmark_stats.setup_index_load_ms +=
             std::chrono::duration_cast<std::chrono::microseconds>(setup_end - setup_start).count() / 1000.0;
@@ -535,6 +725,15 @@ int main(int argc, char** argv) {
         return 0;
       }
       ParseOptionsEMGPU(argc-1,argv+1,opt);
+      std::string reason = gpu_quant_unsupported_reason(opt);
+      if (!reason.empty()) {
+        if (!opt.index.empty() && is_gpu_index(opt.index)) {
+          cerr << "Error: " << reason << ", and CPU kallisto cannot read a .gpuidx index; "
+               << "pass the original kallisto index instead" << endl;
+          return 1;
+        }
+        exec_cpu_kallisto(argc, argv, reason);
+      }
       if (!CheckOptionsEMGPU(opt)) {
         cerr << endl;
         usageEMGPU(false);
@@ -555,6 +754,7 @@ int main(int argc, char** argv) {
             cerr << "Error: failed to load GPU index " << opt.index << endl;
             return 1;
           }
+          check_index_k_supported(gpu_idx.k);
           Kmer::set_k(gpu_idx.k);  // Required for read k-mer extraction (DeviceKmerLoader::run uses Kmer::k)
           auto setup_end = std::chrono::high_resolution_clock::now();
           auto setup_duration = std::chrono::duration_cast<std::chrono::microseconds>(setup_end - setup_start);
@@ -570,6 +770,7 @@ int main(int argc, char** argv) {
           auto setup_start = std::chrono::high_resolution_clock::now();
           KmerIndex index(opt);
           index.load(opt, true, true, /*gpuMode=*/true);
+          check_index_k_supported(index.k);
           auto setup_end = std::chrono::high_resolution_clock::now();
           auto setup_duration = std::chrono::duration_cast<std::chrono::microseconds>(setup_end - setup_start);
           g_benchmark_stats.setup_index_load_ms += setup_duration.count() / 1000.0;
@@ -634,6 +835,9 @@ int main(int argc, char** argv) {
             call,
             "");
       }
-    } 
+    } else {
+      // index, inspect, quant-tcc, version, cite, h5dump, merge, ...
+      exec_cpu_kallisto(argc, argv, "`" + cmd + "` is not a GPU command");
+    }
   }
 }

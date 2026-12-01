@@ -695,3 +695,191 @@ __global__ void intersect_pairs_kernel(
 
     pair_sizes_out[i] = count;
 }
+
+// =============================================================================
+// 128-bit k-mer extraction (31 < k <= 63).  Same semantics as kmer_kernel /
+// contig_kmer_kernel: canonical k-mer = min(forward, reverse complement), and
+// any k-mer overlapping a non-ACGT base is replaced by the empty value.
+// =============================================================================
+
+__device__ __forceinline__ void kmer128_roll_init(const char* s, uint32_t k,
+                                                  uint64_t& fhi, uint64_t& flo,
+                                                  uint64_t& rhi, uint64_t& rlo,
+                                                  int& bad) {
+  fhi = flo = rhi = rlo = 0;
+  bad = 0;
+  for (uint32_t i = 0; i < k; ++i) {
+    uint8_t code = encode_base_or_invalid(s[i]);
+    if (code > 3) {
+      ++bad;
+      code = 0;
+    }
+    kmer128_set_base(fhi, flo, i, code);
+    kmer128_set_base(rhi, rlo, k - 1 - i, code ^ 0x3);
+  }
+}
+
+__device__ __forceinline__ void kmer128_roll_next(const char* s, uint32_t i, uint32_t k,
+                                                  uint64_t& fhi, uint64_t& flo,
+                                                  uint64_t& rhi, uint64_t& rlo,
+                                                  int& bad) {
+  // k-mer i covers s[i .. i+k); s[i-1] leaves, s[i+k-1] enters.
+  if (encode_base_or_invalid(s[i - 1]) > 3) --bad;
+  uint8_t code_in = encode_base_or_invalid(s[i + k - 1]);
+  if (code_in > 3) {
+    ++bad;
+    code_in = 0;
+  }
+  kmer128_shl2(fhi, flo);
+  kmer128_set_base(fhi, flo, k - 1, code_in);
+  kmer128_shr2(rhi, rlo);
+  kmer128_set_base(rhi, rlo, 0, code_in ^ 0x3);
+  kmer128_mask(rhi, rlo, k);
+}
+
+__device__ __forceinline__ Kmer128 kmer128_canonical(uint64_t fhi, uint64_t flo,
+                                                     uint64_t rhi, uint64_t rlo) {
+  Kmer128 f{fhi, flo};
+  Kmer128 r{rhi, rlo};
+  return kmer128_less(f, r) ? f : r;
+}
+
+__global__ void kmer_kernel128(
+    const char* __restrict__ reads,
+    const uint64_t* __restrict__ offsets,
+    const uint32_t* __restrict__ lengths,
+    const uint32_t* __restrict__ kmers_counts,
+    const uint64_t* __restrict__ kmers_offsets,
+    Kmer128* __restrict__ out_kmers,
+    uint32_t num_reads,
+    uint32_t k)
+{
+  uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= num_reads) return;
+
+  const char* read = reads + offsets[r];
+  uint32_t L = lengths[r];
+  uint32_t n_kmers = kmers_counts[r];
+  uint64_t out0 = kmers_offsets[r];
+  if (L < k || n_kmers == 0) return;
+
+  const Kmer128 empty = kmer128_empty();
+  uint64_t fhi, flo, rhi, rlo;
+  int bad;
+  kmer128_roll_init(read, k, fhi, flo, rhi, rlo, bad);
+  out_kmers[out0] = (bad > 0) ? empty : kmer128_canonical(fhi, flo, rhi, rlo);
+  for (uint32_t i = 1; i < n_kmers; ++i) {
+    kmer128_roll_next(read, i, k, fhi, flo, rhi, rlo, bad);
+    out_kmers[out0 + i] = (bad > 0) ? empty : kmer128_canonical(fhi, flo, rhi, rlo);
+  }
+}
+
+__global__ void contig_kmer_kernel128(
+    const char* __restrict__ seq,
+    const uint64_t* __restrict__ block_seq_offsets,
+    const uint32_t* __restrict__ block_num_kmers,
+    const int* __restrict__ block_ec_ids,
+    const uint64_t* __restrict__ block_output_offsets,
+    Kmer128* __restrict__ out_kmers,
+    int* __restrict__ out_ecs,
+    uint32_t k,
+    uint64_t num_blocks)
+{
+  uint64_t block_id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (block_id >= num_blocks) return;
+
+  const char* block_seq = seq + block_seq_offsets[block_id];
+  uint32_t n_kmers = block_num_kmers[block_id];
+  int ec_id = block_ec_ids[block_id];
+  uint64_t out_base = block_output_offsets[block_id];
+  if (n_kmers == 0) return;
+
+  const Kmer128 empty = kmer128_empty();
+  uint64_t fhi, flo, rhi, rlo;
+  int bad;
+  kmer128_roll_init(block_seq, k, fhi, flo, rhi, rlo, bad);
+  out_kmers[out_base] = (bad == 0) ? kmer128_canonical(fhi, flo, rhi, rlo) : empty;
+  out_ecs[out_base] = (bad == 0) ? ec_id : -1;
+  for (uint32_t i = 1; i < n_kmers; ++i) {
+    kmer128_roll_next(block_seq, i, k, fhi, flo, rhi, rlo, bad);
+    out_kmers[out_base + i] = (bad == 0) ? kmer128_canonical(fhi, flo, rhi, rlo) : empty;
+    out_ecs[out_base + i] = (bad == 0) ? ec_id : -1;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// --union (CPU kallisto: MinCollector::unionECs). A read's transcript set is the
+// union, rather than the intersection, of the transcript sets of the ECs of its
+// k-mers. Pass 1 bounds the output by the sum of the EC sizes; pass 2 writes the
+// concatenation, sorts it in place (heapsort: no extra memory, any EC size) and
+// removes duplicates, so read_transcripts holds a sorted, unique list exactly as
+// the intersection path produces.
+// -----------------------------------------------------------------------------
+__global__ void compute_union_sizes_kernel(
+    const int* __restrict__ read_ecs,
+    const uint64_t* __restrict__ read_ec_offsets,
+    const uint64_t* __restrict__ ecmap_offsets,
+    uint64_t* __restrict__ output_sizes,
+    uint64_t num_reads) {
+  uint64_t read_id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (read_id >= num_reads) return;
+  uint64_t total = 0;
+  for (uint64_t i = read_ec_offsets[read_id]; i < read_ec_offsets[read_id + 1]; ++i) {
+    int ec = read_ecs[i];
+    total += ecmap_offsets[ec + 1] - ecmap_offsets[ec];
+  }
+  output_sizes[read_id] = total;
+}
+
+__device__ __forceinline__ void union_sift_down(int* a, int64_t start, int64_t end) {
+  int64_t root = start;
+  while (2 * root + 1 <= end) {
+    int64_t child = 2 * root + 1;
+    if (child + 1 <= end && a[child] < a[child + 1]) ++child;
+    if (a[root] < a[child]) {
+      int t = a[root]; a[root] = a[child]; a[child] = t;
+      root = child;
+    } else {
+      return;
+    }
+  }
+}
+
+__global__ void union_transcripts_kernel(
+    const int* __restrict__ read_ecs,
+    const uint64_t* __restrict__ read_ec_offsets,
+    const int* __restrict__ ecmap_transcripts,
+    const uint64_t* __restrict__ ecmap_offsets,
+    const uint64_t* __restrict__ output_offsets,
+    int* __restrict__ output_transcripts,
+    uint64_t* __restrict__ output_sizes,
+    uint64_t num_reads) {
+  uint64_t read_id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (read_id >= num_reads) return;
+  uint64_t ec_start = read_ec_offsets[read_id];
+  uint64_t ec_end = read_ec_offsets[read_id + 1];
+  uint64_t out = output_offsets[read_id];
+  int* a = output_transcripts + out;
+  if (ec_end <= ec_start) { output_sizes[read_id] = 0; return; }
+
+  uint64_t n = 0;
+  for (uint64_t i = ec_start; i < ec_end; ++i) {
+    int ec = read_ecs[i];
+    for (uint64_t j = ecmap_offsets[ec]; j < ecmap_offsets[ec + 1]; ++j) a[n++] = ecmap_transcripts[j];
+  }
+  if (ec_end - ec_start == 1) { output_sizes[read_id] = n; return; }  // one EC: already sorted/unique
+
+  // heapsort a[0..n)
+  int64_t m = static_cast<int64_t>(n);
+  for (int64_t start = (m - 2) / 2; start >= 0; --start) union_sift_down(a, start, m - 1);
+  for (int64_t end = m - 1; end > 0; --end) {
+    int t = a[0]; a[0] = a[end]; a[end] = t;
+    union_sift_down(a, 0, end - 1);
+  }
+  // dedup
+  uint64_t w = 0;
+  for (uint64_t i = 0; i < n; ++i) {
+    if (w == 0 || a[i] != a[w - 1]) a[w++] = a[i];
+  }
+  output_sizes[read_id] = w;
+}
