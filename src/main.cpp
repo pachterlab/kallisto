@@ -1063,6 +1063,9 @@ bool CheckOptionsBus(ProgramOptions &opt) {
   }
 
   ProgramOptions::StrandType strand = ProgramOptions::StrandType::None;
+  // True only if the user gave --fr-stranded, --rf-stranded, --unstranded or a strand suffix.
+  // Technology presets below may change opt.strand_specific, so record this first.
+  const bool strand_from_user = opt.strand_specific;
 
   bool do_bulk_mode = (opt.technology == "BULK");
   if (do_bulk_mode) {
@@ -1513,10 +1516,13 @@ bool CheckOptionsBus(ProgramOptions &opt) {
     std::cerr << "[bus] Using " << opt.tagsequence << " as UMI tag sequence" << std::endl;
   }
 
-  if (opt.strand_specific && opt.strand == ProgramOptions::StrandType::None) {
-    opt.strand_specific = false;  // User specified --unstranded
-  } else if (!opt.strand_specific && ret) {
+  if (strand_from_user) {
+    // An explicit strand option always wins over the technology default
+    opt.strand_specific = (opt.strand != ProgramOptions::StrandType::None);
+  } else if (ret) {
+    // No strand option given: apply the technology's default orientation
     opt.strand = strand;
+    opt.strand_specific = false;
     if (opt.strand == ProgramOptions::StrandType::FR) {
       std::cerr << "[bus] Note: Strand option was not specified; setting it to --fr-stranded for "
               "specified technology"
